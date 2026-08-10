@@ -1,12 +1,16 @@
-import React, { useState, useMemo, useCallback, useEffect } from "react";
+import React, { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import { auth, db } from "./firebase";
 import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   onAuthStateChanged,
   signOut,
+  deleteUser,
+  reauthenticateWithCredential,
+  EmailAuthProvider,
+  updatePassword,
 } from "firebase/auth";
-import { ref, onValue, runTransaction, remove, push, set, update } from "firebase/database";
+import { ref, onValue, runTransaction, remove, push, set, update, get } from "firebase/database";
 import {
   Calendar,
   Clock,
@@ -27,6 +31,17 @@ import {
   CalendarDays,
   ClipboardList,
   Pencil,
+  GraduationCap,
+  Music,
+  IdCard,
+  Eye,
+  EyeOff,
+  ShieldCheck,
+  Construction,
+  AlertTriangle,
+  MessageCircle,
+  Bot,
+  Send,
 } from "lucide-react";
 
 // ============================================================
@@ -60,44 +75,11 @@ const SLOTS = Array.from({ length: 13 }, (_, i) => {
   };
 });
 
-const PIN_MIN = 4;
-const PIN_MAX = 12;
-const isValidPin = (pin) => new RegExp(`^\\d{${PIN_MIN},${PIN_MAX}}$`).test(String(pin || ""));
-
-// ---------- 캘린더 일정 종류 ----------
-// event(행사)·exam(시험)은 편집 가능, reservation(예약)은 읽기 전용.
-// Tailwind가 스캔하도록 클래스명은 전체 문자열로 적어둡니다.
-const CAL_TYPES = {
-  event: {
-    label: "관현악단 행사",
-    dot: "bg-violet-500",
-    chipBg: "bg-violet-50",
-    chipText: "text-violet-700",
-    chipRing: "ring-violet-200",
-    btn: "bg-violet-600",
-  },
-  exam: {
-    label: "시험 일정",
-    dot: "bg-rose-500",
-    chipBg: "bg-rose-50",
-    chipText: "text-rose-700",
-    chipRing: "ring-rose-200",
-    btn: "bg-rose-600",
-  },
-  reservation: {
-    label: "예약",
-    dot: "bg-emerald-500",
-    chipBg: "bg-emerald-50",
-    chipText: "text-emerald-700",
-    chipRing: "ring-emerald-200",
-    btn: "bg-emerald-600",
-  },
-};
-const EXAM_GRADES = ["1학년", "2학년", "3학년", "전체"];
+// ---------- 캘린더 일정 종류는 EVENT_TYPES(파일 하단)에서 정의 ----------
 
 // ---------- Firebase 인증 헬퍼 ----------
-// 닉네임을 그대로 이메일로 쓸 수 없으므로, 닉네임을 해시해
-// 가짜 이메일(u-{해시}@users.clubroom.app)을 만들고 PIN을 비밀번호로 씁니다.
+// 아이디를 그대로 이메일로 쓸 수 없으므로, 아이디를 해시해
+// 가짜 이메일(u-{해시}@users.clubroom.app)을 만들고 비밀번호를 그대로 씁니다.
 const hashNickname = (nickname) => {
   const normalized = String(nickname || "").trim().normalize("NFKC");
   let hash = 2166136261;
@@ -108,26 +90,237 @@ const hashNickname = (nickname) => {
   return (hash >>> 0).toString(36);
 };
 const emailForNickname = (nickname) => `u-${hashNickname(nickname)}@users.clubroom.app`;
-const passwordFromPin = (pin) => `ClubRoom_PIN_v1:${pin}`;
 
-// 가입을 먼저 시도하고, 이미 있는 계정이면 로그인으로 넘어갑니다.
-// (이메일 열거 보호가 켜진 프로젝트에서도 안전하게 동작하는 순서)
-async function authenticate(nickname, pin) {
-  const email = emailForNickname(nickname);
-  const password = passwordFromPin(pin);
+// ---------- 회원가입 선택지 ----------
+const GRADES = ["예과1학년", "예과2학년", "본과1학년", "본과2학년", "본과3학년", "본과4학년"];
+const INSTRUMENTS = ["1Vn", "2Vn", "Va", "Vc", "Cb", "Fl", "Ob", "Cl", "Bsn", "Hrn", "Tpt"];
+
+// 예약 사유: 단일 선택. 각 사유마다 고유 색을 둬서 요일별 요약 칸에서 구분됨.
+const REASONS = [
+  { id: "practice", label: "악기 연습", dot: "bg-blue-500", chipBg: "bg-blue-100", chipText: "text-blue-700" },
+  { id: "exam", label: "시험 공부", dot: "bg-amber-500", chipBg: "bg-amber-100", chipText: "text-amber-700" },
+  { id: "event", label: "동아리 행사 준비", dot: "bg-violet-500", chipBg: "bg-violet-100", chipText: "text-violet-700" },
+  { id: "etc", label: "기타", dot: "bg-slate-400", chipBg: "bg-slate-100", chipText: "text-slate-600" },
+];
+const REASON_MAP = Object.fromEntries(REASONS.map((r) => [r.id, r]));
+const reasonOf = (id) => REASON_MAP[id] || REASONS[3];
+
+const isValidUsername = (id) => /^[a-zA-Z0-9_]{4,20}$/.test(String(id || "").trim());
+
+// "로그인 정보 기억하기" 체크 시 이 기기에만 저장되는 아이디·비밀번호
+// (서버로 전송되지 않고 브라우저 localStorage에만 남음)
+const REMEMBER_KEY = "clubroom_remember_login";
+const loadRememberedLogin = () => {
   try {
-    return await createUserWithEmailAndPassword(auth, email, password);
+    const raw = localStorage.getItem(REMEMBER_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
+const saveRememberedLogin = (username, password) => {
+  try {
+    localStorage.setItem(REMEMBER_KEY, JSON.stringify({ username, password }));
+  } catch {
+    /* 저장 실패는 무시(예: 프라이빗 브라우징) */
+  }
+};
+const clearRememberedLogin = () => {
+  try {
+    localStorage.removeItem(REMEMBER_KEY);
+  } catch {
+    /* 무시 */
+  }
+};
+const isValidPassword = (pw) => String(pw || "").length >= 6 && String(pw || "").length <= 30;
+
+// 아이디로 회원가입: Firebase Auth 계정 생성 + 프로필(이름·학년·악기)을 DB에 저장
+// + 아이디→이메일 색인(usernameIndex)도 함께 등록 (나중에 아이디 변경을 가능하게 하는 핵심 장치)
+async function signup({ username, password, name, grade, instrument }) {
+  const email = emailForNickname(username);
+  let cred;
+  try {
+    cred = await createUserWithEmailAndPassword(auth, email, password);
   } catch (e) {
-    if (e.code === "auth/email-already-in-use") {
-      try {
-        return await signInWithEmailAndPassword(auth, email, password);
-      } catch (signInErr) {
-        if (signInErr.code === "auth/wrong-password" || signInErr.code === "auth/invalid-credential")
-          throw new Error("이미 쓰는 닉네임인데 비밀번호가 달라요.");
-        throw signInErr;
-      }
+    if (e.code === "auth/email-already-in-use") throw new Error("이미 사용 중인 아이디예요.");
+    if (e.code === "auth/weak-password") throw new Error("비밀번호는 6자 이상이어야 해요.");
+    throw e;
+  }
+  // 계정 생성 직후엔 Realtime Database 쪽에 인증 정보가 아직 안 붙어있을 수 있어
+  // 토큰을 한 번 강제로 갱신한 뒤 프로필을 저장합니다(간헐적 permission_denied 방지).
+  try {
+    await cred.user.getIdToken(true);
+    await set(ref(db, `clubRoomScheduler/users/${cred.user.uid}`), {
+      username,
+      name,
+      grade,
+      instrument,
+      createdAt: Date.now(),
+    });
+    await set(ref(db, `clubRoomScheduler/usernameIndex/${username}`), email);
+    // 본인확인용 색인: 실제 개인정보를 그대로 공개하지 않도록 이름은 해시로 저장
+    await set(ref(db, `clubRoomScheduler/resetVerify/${username}`), {
+      uid: cred.user.uid,
+      nameHash: hashNickname(name),
+      grade,
+      instrument,
+    });
+  } catch (e) {
+    // 계정 자체는 이미 만들어졌으니, 프로필 저장 실패를 구분해서 알려줍니다.
+    throw new Error("계정은 만들어졌지만 프로필 저장에 실패했어요. 다시 로그인해서 시도해주세요.");
+  }
+  return cred;
+}
+
+// 아이디 → 실제 로그인용 이메일을 찾는다. 색인(usernameIndex)에 있으면 그 값을,
+// 없으면(아직 색인이 없던 옛 계정) 예전 방식(해시)으로 계산해 폴백한다.
+async function resolveLoginEmail(username) {
+  try {
+    const snap = await get(ref(db, `clubRoomScheduler/usernameIndex/${username}`));
+    if (snap.exists()) return snap.val();
+  } catch {
+    // 색인 조회 실패 시 무시하고 기존 방식으로 폴백
+  }
+  return emailForNickname(username);
+}
+
+// 아이디+비밀번호 로그인
+async function login(username, password) {
+  const email = await resolveLoginEmail(username);
+  let cred;
+  try {
+    cred = await signInWithEmailAndPassword(auth, email, password);
+  } catch (e) {
+    if (e.code === "auth/wrong-password" || e.code === "auth/invalid-credential")
+      throw new Error("아이디 또는 비밀번호가 올바르지 않아요.");
+    if (e.code === "auth/user-not-found") throw new Error("가입되지 않은 아이디예요. 회원가입을 먼저 해주세요.");
+    throw e;
+  }
+
+  // 인증 자체는 성공했더라도(Firebase 계정은 지울 수 없어 남아있을 수 있음),
+  // 프로필이 없으면 = 관리자가 삭제한 계정 → 여기서 바로 다시 로그아웃시키고 화면 전환을 막는다.
+  let prof = null;
+  try {
+    const profSnap = await get(ref(db, `clubRoomScheduler/users/${cred.user.uid}`));
+    if (!profSnap.exists()) {
+      await signOut(auth);
+      clearRememberedLogin();
+      throw new Error("삭제되었거나 존재하지 않는 계정이에요. 관리자에게 문의해주세요.");
     }
-    if (e.code === "auth/weak-password") throw new Error("비밀번호가 너무 짧아요.");
+    prof = profSnap.val();
+  } catch (e) {
+    if (e.message?.includes("삭제되었거나")) throw e; // 위에서 만든 차단 메시지는 그대로 전달
+    /* 그 외 조회 실패(네트워크 등)는 과도한 차단을 피하기 위해 통과시킴 */
+  }
+
+  // 색인에 없던 옛 계정이면, 로그인 성공을 계기로 색인을 채워둔다(다음부터는 아이디 변경도 가능해짐).
+  try {
+    await set(ref(db, `clubRoomScheduler/usernameIndex/${username}`), email);
+  } catch {
+    /* 백필 실패는 무시 — 다음 로그인 때 다시 시도됨 */
+  }
+  // 본인확인용 색인도 로그인할 때마다 최신 프로필로 갱신 (이름/학년/악기가 바뀌었을 수 있으므로)
+  try {
+    if (prof) {
+      await set(ref(db, `clubRoomScheduler/resetVerify/${username}`), {
+        uid: cred.user.uid,
+        nameHash: hashNickname(prof.name || ""),
+        grade: prof.grade || null,
+        instrument: prof.instrument || null,
+      });
+    }
+  } catch {
+    /* 갱신 실패는 무시 */
+  }
+  return cred;
+}
+
+// 아이디 변경: 이메일 자체는 바꾸지 않고(불가능/불안정하므로) usernameIndex만 옮긴다.
+// 반드시 현재 비밀번호로 재인증한 뒤 진행한다.
+async function changeUsername(oldUsername, newUsername, currentPassword) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("로그인이 필요해요.");
+  if (!isValidUsername(newUsername)) throw new Error("아이디는 영문/숫자 4~20자로 입력해주세요.");
+  if (newUsername === oldUsername) return;
+
+  try {
+    const cred = EmailAuthProvider.credential(user.email, currentPassword);
+    await reauthenticateWithCredential(user, cred);
+  } catch (e) {
+    if (e.code === "auth/wrong-password" || e.code === "auth/invalid-credential")
+      throw new Error("현재 비밀번호가 일치하지 않아요.");
+    throw e;
+  }
+
+  const snap = await get(ref(db, `clubRoomScheduler/usernameIndex/${newUsername}`));
+  if (snap.exists() && snap.val() !== user.email) {
+    throw new Error("이미 사용 중인 아이디예요.");
+  }
+
+  await set(ref(db, `clubRoomScheduler/usernameIndex/${newUsername}`), user.email);
+  try {
+    await remove(ref(db, `clubRoomScheduler/usernameIndex/${oldUsername}`));
+  } catch {
+    /* 예전 색인이 애초에 없었을 수도 있음(레거시 계정) — 무시 */
+  }
+  await update(ref(db, `clubRoomScheduler/users/${user.uid}`), { username: newUsername });
+
+  // 본인확인용 색인도 새 아이디로 옮김
+  try {
+    const profSnap = await get(ref(db, `clubRoomScheduler/users/${user.uid}`));
+    const prof = profSnap.val() || {};
+    await set(ref(db, `clubRoomScheduler/resetVerify/${newUsername}`), {
+      uid: user.uid,
+      nameHash: hashNickname(prof.name || ""),
+      grade: prof.grade || null,
+      instrument: prof.instrument || null,
+    });
+    await remove(ref(db, `clubRoomScheduler/resetVerify/${oldUsername}`));
+  } catch {
+    /* 이전 색인이 없었을 수도 있음 — 무시 */
+  }
+}
+
+// 비밀번호 찾기 1단계: 아이디로 본인확인용 색인 조회
+async function fetchResetVerifyInfo(username) {
+  const snap = await get(ref(db, `clubRoomScheduler/resetVerify/${username}`));
+  if (!snap.exists()) throw new Error("가입 정보를 찾을 수 없어요. 아이디를 다시 확인해주세요.");
+  return snap.val();
+}
+
+// 비밀번호 찾기 2단계: 이름·학년·악기가 일치하는지 확인하고, 맞으면 재설정 요청을 남긴다.
+// (실제 비밀번호 교체는 관리자가 별도로 처리해야 함 — 클라이언트만으로는 불가능)
+async function verifyIdentityAndRequestReset(username, { name, grade, instrument }) {
+  const info = await fetchResetVerifyInfo(username);
+  const matches =
+    info.nameHash === hashNickname(name) && info.grade === grade && info.instrument === instrument;
+  if (!matches) throw new Error("입력하신 정보가 가입 정보와 일치하지 않아요.");
+  await set(ref(db, `clubRoomScheduler/passwordResetRequests/${username}`), {
+    uid: info.uid,
+    requestedAt: Date.now(),
+  });
+  return true;
+}
+
+// 비밀번호 변경: 현재 비밀번호로 재인증 후 새 비밀번호로 교체
+async function changePassword(currentPassword, newPassword) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("로그인이 필요해요.");
+  if (!isValidPassword(newPassword)) throw new Error("새 비밀번호는 6~30자로 입력해주세요.");
+
+  try {
+    const cred = EmailAuthProvider.credential(user.email, currentPassword);
+    await reauthenticateWithCredential(user, cred);
+  } catch (e) {
+    if (e.code === "auth/wrong-password" || e.code === "auth/invalid-credential")
+      throw new Error("현재 비밀번호가 일치하지 않아요.");
+    throw e;
+  }
+
+  try {
+    await updatePassword(user, newPassword);
+  } catch (e) {
+    if (e.code === "auth/weak-password") throw new Error("새 비밀번호는 6자 이상이어야 해요.");
     throw e;
   }
 }
@@ -149,10 +342,41 @@ const formatHeaderDate = (date) =>
   `${date.getMonth() + 1}월 ${date.getDate()}일 (${WEEKDAYS[date.getDay()]})`;
 const isSameDay = (a, b) => toDateKey(a) === toDateKey(b);
 
+// 알림 탭에서 쓰는 "오늘/내일/N일 후" 상대 날짜 라벨
+const relativeDayLabel = (dateKey) => {
+  const todayKey = toDateKey(new Date());
+  if (dateKey === todayKey) return "오늘";
+  if (dateKey === toDateKey(addDays(new Date(), 1))) return "내일";
+  const diff = Math.round((new Date(`${dateKey}T00:00:00`) - new Date(`${todayKey}T00:00:00`)) / 86400000);
+  if (diff > 1) return `${diff}일 후`;
+  return `${parseInt(dateKey.slice(5, 7), 10)}월 ${parseInt(dateKey.slice(8, 10), 10)}일`;
+};
+
+// ---------- 휴관(임시 예약 차단) 판정 ----------
+// closures: { id: { roomId: "all"|roomId, startDate, endDate, reason, ... } }
+// 특정 방·날짜가 휴관 기간에 걸리는지 확인 (걸리면 해당 closure 객체, 아니면 null)
+const findClosure = (closures, roomId, dateKey) => {
+  for (const c of Object.values(closures || {})) {
+    if (!c.startDate || !c.endDate) continue;
+    if (dateKey < c.startDate || dateKey > c.endDate) continue;
+    if (c.roomId === "all" || c.roomId === roomId) return c;
+  }
+  return null;
+};
+// 그날 모든 방이 휴관인지 (요일 목록에 뱃지 표시용)
+const isDayFullyClosed = (closures, dateKey) => ROOMS.every((r) => !!findClosure(closures, r.id, dateKey));
+// 그날 일부 방이라도 휴관인지
+const isDayPartlyClosed = (closures, dateKey) => ROOMS.some((r) => !!findClosure(closures, r.id, dateKey));
+
 // ---------- 예약 오픈 규칙 ----------
-// 한 주(월~일)의 예약은 "그 전주 일요일 오전 11시"에 한꺼번에 열린다.
-// 즉, 매주 일요일 오전 11시에 바로 다음 월~일 한 주가 오픈된다.
-const BOOKING_OPEN_HOUR = 11;
+// 기본값: 매주 일요일 오전 11시에 다음 한 주(월~일)가 오픈된다.
+// 관리자 페이지에서 요일·시각을 바꿀 수 있음 (clubRoomScheduler/settings/bookingOpen)
+const DEFAULT_BOOKING_OPEN = { weekday: 0, hour: 11 }; // weekday: 0=일 1=월 ... 6=토
+
+// 그 요일이 "해당 주 월요일" 며칠 전인지 계산 (0~6)
+function daysBeforeFromWeekday(weekday) {
+  return (1 - weekday + 7) % 7;
+}
 
 // 날짜가 속한 주의 월요일 0시
 function getWeekStart(date) {
@@ -169,15 +393,15 @@ function getWeekEnd(date) {
   end.setDate(end.getDate() + 6);
   return end;
 }
-// 그 주의 예약이 열리는 시각 = 직전 일요일(= 그 주 월요일 - 1일) 오전 11시
-function getBookingOpenTime(date) {
+// 그 주의 예약이 열리는 시각 = 설정된 요일·시각 기준
+function getBookingOpenTime(date, config = DEFAULT_BOOKING_OPEN) {
   const open = getWeekStart(date);
-  open.setDate(open.getDate() - 1);
-  open.setHours(BOOKING_OPEN_HOUR, 0, 0, 0);
+  open.setDate(open.getDate() - daysBeforeFromWeekday(config.weekday));
+  open.setHours(config.hour, 0, 0, 0);
   return open;
 }
-function isBookingOpen(date, now) {
-  return now.getTime() >= getBookingOpenTime(date).getTime();
+function isBookingOpen(date, now, config = DEFAULT_BOOKING_OPEN) {
+  return now.getTime() >= getBookingOpenTime(date, config).getTime();
 }
 // "3일 14시간 후" 같은 남은 시간 문구
 function formatCountdown(target, now) {
@@ -192,6 +416,25 @@ function formatCountdown(target, now) {
   return `${mins}분 후`;
 }
 const mdLabel = (date) => `${date.getMonth() + 1}월 ${date.getDate()}일`;
+
+// 오전/오후 12시간제 라벨 (예: 오전 11시, 오후 3시)
+const ampmHourLabel = (hour24) => {
+  const ampm = hour24 < 12 ? "오전" : "오후";
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${ampm} ${hour12}시`;
+};
+// "7월 20일 (일) 오전 11시" 같은 특정 시점 라벨
+const formatOpenMoment = (openTime) => `${mdLabel(openTime)} (${WEEKDAYS[openTime.getDay()]}) ${ampmHourLabel(openTime.getHours())}`;
+// "매주 일요일 오전 11시" 같은 일반 규칙 라벨 (특정 날짜에 안 묶임)
+const formatOpenRuleLabel = (config) => `매주 ${WEEKDAYS[config.weekday]}요일 ${ampmHourLabel(config.hour)}`;
+
+// 요일별 예약 요약처럼 공간이 좁은 곳에서 쓰는 축약 이름.
+// 영문(숫자/밑줄 포함)으로만 이루어져 있고 3자 이상이면 앞 3글자만 표시.
+// (옛 한글 닉네임 등 영문이 아닌 이름은 그대로 표시)
+const shortenId = (id) => {
+  const s = String(id || "");
+  return /^[a-zA-Z][a-zA-Z0-9_]{2,}$/.test(s) ? s.slice(0, 3) : s;
+};
 
 // 달력 한 달 그리드: 그 달이 포함된 주 단위로 일요일~토요일 칸을 모두 채움
 function buildMonthGrid(monthDate) {
@@ -240,8 +483,8 @@ function SplashScreen({ onNext }) {
           transform: visible ? "translateY(0)" : "translateY(20px)",
         }}
       >
-        <div className="w-20 h-20 rounded-3xl bg-white/10 backdrop-blur flex items-center justify-center ring-1 ring-white/20">
-          <DoorOpen size={40} className="text-indigo-200" />
+        <div className="w-24 h-24 rounded-3xl overflow-hidden shadow-lg shadow-black/30 ring-1 ring-white/20">
+          <img src="/pwa-512x512.png" alt={APP_NAME} className="w-full h-full object-cover" />
         </div>
         <div className="text-center">
           <h1 className="text-3xl font-black text-white tracking-tight">{APP_NAME}</h1>
@@ -261,24 +504,34 @@ function SplashScreen({ onNext }) {
 // ============================================================
 // 화면 2: 로그인 (닉네임 + 숫자 PIN)
 // ============================================================
-function LoginScreen({ onLogin }) {
-  const [nickname, setNickname] = useState("");
-  const [pin, setPin] = useState("");
+function LoginScreen({ onLogin, onGoSignup, onGoForgotPassword }) {
+  const remembered = useMemo(() => loadRememberedLogin(), []);
+  const [username, setUsername] = useState(remembered?.username || "");
+  const [password, setPassword] = useState(remembered?.password || "");
+  const [remember, setRemember] = useState(!!remembered);
+  const [showPw, setShowPw] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [failCount, setFailCount] = useState(0); // 2회 이상 틀리면 비밀번호 찾기 링크 노출
 
-  const canSubmit = nickname.trim() && isValidPin(pin) && !submitting;
+  const canSubmit = username.trim() && password && !submitting;
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
     setSubmitting(true);
     setError("");
     try {
-      await authenticate(nickname.trim(), pin);
+      await login(username.trim(), password);
+      if (remember) {
+        saveRememberedLogin(username.trim(), password);
+      } else {
+        clearRememberedLogin();
+      }
       // 로그인 성공 시 onAuthStateChanged가 화면을 home으로 바꿉니다.
-      onLogin(nickname.trim());
+      onLogin(username.trim());
     } catch (e) {
       setError(e.message || "로그인에 실패했어요. 잠시 후 다시 시도해주세요.");
+      setFailCount((n) => n + 1);
       setSubmitting(false);
     }
   };
@@ -288,16 +541,15 @@ function LoginScreen({ onLogin }) {
       className="absolute inset-0 flex flex-col justify-center px-8"
       style={{ background: "linear-gradient(160deg, #f8faff 0%, #eef2ff 100%)" }}
     >
+      <PwaInstallGuideBanner />
+
       <div className="flex flex-col items-center gap-3 mb-10">
-        <div
-          className="w-16 h-16 rounded-2xl flex items-center justify-center shadow-lg"
-          style={{ background: "linear-gradient(135deg, #6366f1, #8b5cf6)" }}
-        >
-          <DoorOpen size={28} className="text-white" />
+        <div className="w-16 h-16 rounded-2xl overflow-hidden shadow-lg">
+          <img src="/pwa-512x512.png" alt={APP_NAME} className="w-full h-full object-cover" />
         </div>
         <div className="text-center">
           <h2 className="text-xl font-bold text-slate-800">{APP_NAME}</h2>
-          <p className="text-sm text-slate-500 mt-1">닉네임과 숫자 비밀번호로 시작하세요</p>
+          <p className="text-sm text-slate-500 mt-1">아이디와 비밀번호로 로그인하세요</p>
         </div>
       </div>
 
@@ -305,24 +557,259 @@ function LoginScreen({ onLogin }) {
         <div className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 focus-within:ring-2 focus-within:ring-indigo-400 transition">
           <User size={18} className="text-slate-400 shrink-0" />
           <input
-            value={nickname}
-            onChange={(e) => setNickname(e.target.value)}
-            placeholder="닉네임"
-            maxLength={16}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            placeholder="아이디"
+            maxLength={20}
+            autoCapitalize="none"
             className="flex-1 bg-transparent outline-none text-slate-800 placeholder-slate-400 text-sm"
           />
         </div>
         <div className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 focus-within:ring-2 focus-within:ring-indigo-400 transition">
           <Lock size={18} className="text-slate-400 shrink-0" />
           <input
-            value={pin}
-            onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, PIN_MAX))}
-            placeholder={`숫자 비밀번호 (${PIN_MIN}~${PIN_MAX}자리)`}
-            inputMode="numeric"
-            type="password"
-            className="flex-1 bg-transparent outline-none text-slate-800 placeholder-slate-400 text-sm tracking-widest"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="비밀번호"
+            type={showPw ? "text" : "password"}
+            className="flex-1 bg-transparent outline-none text-slate-800 placeholder-slate-400 text-sm"
+          />
+          <button
+            type="button"
+            onClick={() => setShowPw((v) => !v)}
+            aria-label={showPw ? "비밀번호 숨기기" : "비밀번호 보기"}
+            className="text-slate-400 shrink-0"
+          >
+            {showPw ? <EyeOff size={17} /> : <Eye size={17} />}
+          </button>
+        </div>
+
+        {/* 로그인 정보 기억하기 */}
+        <label className="flex items-center gap-2 px-1 py-1 select-none cursor-pointer">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={remember}
+            onClick={() => setRemember((v) => !v)}
+            className={`w-5 h-5 rounded-md shrink-0 flex items-center justify-center ring-1 transition ${
+              remember ? "bg-indigo-600 ring-indigo-600" : "bg-white ring-slate-300"
+            }`}
+          >
+            {remember && <Check size={13} className="text-white" />}
+          </button>
+          <span className="text-xs font-semibold text-slate-500">로그인 정보 기억하기</span>
+        </label>
+
+        {error && <p className="text-xs text-rose-500 px-1">{error}</p>}
+
+        {failCount >= 2 && (
+          <button
+            onClick={() => onGoForgotPassword(username.trim())}
+            className="text-center text-xs font-bold text-slate-500 py-1"
+          >
+            비밀번호를 잊어버리셨나요? <span className="underline text-indigo-600">여기서 재설정</span>
+          </button>
+        )}
+
+        <button
+          onClick={handleSubmit}
+          disabled={!canSubmit}
+          className={`mt-2 flex items-center justify-center gap-2 rounded-2xl py-4 font-bold text-sm transition ${
+            canSubmit
+              ? "bg-indigo-600 text-white shadow-lg shadow-indigo-200 active:scale-[0.98]"
+              : "bg-slate-200 text-slate-400"
+          }`}
+        >
+          {submitting ? <Loader2 size={18} className="animate-spin" /> : "로그인"}
+        </button>
+
+        <button
+          onClick={onGoSignup}
+          className="mt-1 text-center text-sm font-bold text-indigo-600 py-2"
+        >
+          아직 계정이 없으신가요? <span className="underline">회원가입</span>
+        </button>
+      </div>
+
+      <HelpChatWidget />
+    </div>
+  );
+}
+
+// ============================================================
+// 화면 2-1: 회원가입 (이름·학년·악기·아이디·비밀번호)
+// ============================================================
+function SignupScreen({ onSignedUp, onGoLogin }) {
+  const [form, setForm] = useState({
+    name: "",
+    grade: GRADES[0],
+    instrument: INSTRUMENTS[0],
+    username: "",
+    password: "",
+    confirm: "",
+  });
+  const [showPw, setShowPw] = useState(false);
+  const [remember, setRemember] = useState(false); // 로그인 정보 기억하기
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  const setField = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
+
+  const validate = () => {
+    if (!form.name.trim()) return "이름을 입력해주세요.";
+    if (!isValidUsername(form.username)) return "아이디는 영문/숫자 4~20자로 입력해주세요.";
+    if (!isValidPassword(form.password)) return "비밀번호는 6~30자로 입력해주세요.";
+    if (form.password !== form.confirm) return "비밀번호가 서로 달라요.";
+    return "";
+  };
+
+  const canSubmit =
+    form.name.trim() && isValidUsername(form.username) && isValidPassword(form.password) && form.confirm && !submitting;
+
+  const handleSubmit = async () => {
+    const v = validate();
+    if (v) {
+      setError(v);
+      return;
+    }
+    setSubmitting(true);
+    setError("");
+    try {
+      await signup({
+        username: form.username.trim(),
+        password: form.password,
+        name: form.name.trim(),
+        grade: form.grade,
+        instrument: form.instrument,
+      });
+      if (remember) {
+        saveRememberedLogin(form.username.trim(), form.password);
+      } else {
+        clearRememberedLogin();
+      }
+      onSignedUp(form.username.trim());
+    } catch (e) {
+      setError(e.message || "회원가입에 실패했어요. 잠시 후 다시 시도해주세요.");
+      setSubmitting(false);
+    }
+  };
+
+  const inputCls =
+    "flex-1 bg-transparent outline-none text-slate-800 placeholder-slate-400 text-sm";
+  const fieldWrap =
+    "flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 focus-within:ring-2 focus-within:ring-indigo-400 transition";
+  const selectCls =
+    "flex-1 bg-transparent outline-none text-slate-800 text-sm appearance-none";
+
+  return (
+    <div
+      className="absolute inset-0 flex flex-col px-6 pt-6 pb-8 overflow-y-auto"
+      style={{ background: "linear-gradient(160deg, #f8faff 0%, #eef2ff 100%)" }}
+    >
+      <button
+        onClick={onGoLogin}
+        aria-label="뒤로"
+        className="w-9 h-9 flex items-center justify-center rounded-xl text-slate-500 -ml-1 mb-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+      >
+        <ChevronLeft size={22} />
+      </button>
+
+      <div className="mb-6">
+        <h2 className="text-xl font-black text-slate-800">회원가입</h2>
+        <p className="text-sm text-slate-500 mt-1">동아리원 정보를 입력해주세요</p>
+      </div>
+
+      <div className="flex flex-col gap-3">
+        {/* 이름 */}
+        <div className={fieldWrap}>
+          <User size={18} className="text-slate-400 shrink-0" />
+          <input value={form.name} onChange={setField("name")} placeholder="이름" maxLength={20} className={inputCls} />
+        </div>
+
+        {/* 학년 */}
+        <div className={fieldWrap}>
+          <GraduationCap size={18} className="text-slate-400 shrink-0" />
+          <select value={form.grade} onChange={setField("grade")} className={selectCls}>
+            {GRADES.map((g) => (
+              <option key={g} value={g}>{g}</option>
+            ))}
+          </select>
+        </div>
+
+        {/* 악기 */}
+        <div className={fieldWrap}>
+          <Music size={18} className="text-slate-400 shrink-0" />
+          <select value={form.instrument} onChange={setField("instrument")} className={selectCls}>
+            {INSTRUMENTS.map((i) => (
+              <option key={i} value={i}>{i}</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="h-px bg-slate-200 my-1" />
+
+        {/* 아이디 */}
+        <div className={fieldWrap}>
+          <IdCard size={18} className="text-slate-400 shrink-0" />
+          <input
+            value={form.username}
+            onChange={setField("username")}
+            placeholder="아이디 (영문/숫자 4~20자)"
+            maxLength={20}
+            autoCapitalize="none"
+            className={inputCls}
           />
         </div>
+
+        {/* 비밀번호 */}
+        <div className={fieldWrap}>
+          <Lock size={18} className="text-slate-400 shrink-0" />
+          <input
+            value={form.password}
+            onChange={setField("password")}
+            placeholder="비밀번호 (6~30자)"
+            type={showPw ? "text" : "password"}
+            className={inputCls}
+          />
+          <button
+            type="button"
+            onClick={() => setShowPw((v) => !v)}
+            aria-label={showPw ? "비밀번호 숨기기" : "비밀번호 보기"}
+            className="text-slate-400 shrink-0"
+          >
+            {showPw ? <EyeOff size={17} /> : <Eye size={17} />}
+          </button>
+        </div>
+
+        {/* 비밀번호 확인 */}
+        <div className={fieldWrap}>
+          <Lock size={18} className="text-slate-400 shrink-0" />
+          <input
+            value={form.confirm}
+            onChange={setField("confirm")}
+            placeholder="비밀번호 확인"
+            type={showPw ? "text" : "password"}
+            className={inputCls}
+          />
+        </div>
+
+        {/* 로그인 정보 기억하기 */}
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={remember}
+          onClick={() => setRemember((v) => !v)}
+          className="flex items-center gap-2 px-1 py-1 select-none"
+        >
+          <span
+            className={`w-5 h-5 rounded-md shrink-0 flex items-center justify-center ring-1 transition ${
+              remember ? "bg-indigo-600 ring-indigo-600" : "bg-white ring-slate-300"
+            }`}
+          >
+            {remember && <Check size={13} className="text-white" />}
+          </span>
+          <span className="text-xs font-semibold text-slate-500">로그인 정보 기억하기</span>
+        </button>
 
         {error && <p className="text-xs text-rose-500 px-1">{error}</p>}
 
@@ -335,22 +822,191 @@ function LoginScreen({ onLogin }) {
               : "bg-slate-200 text-slate-400"
           }`}
         >
-          {submitting ? <Loader2 size={18} className="animate-spin" /> : "시작하기"}
+          {submitting ? <Loader2 size={18} className="animate-spin" /> : "가입하고 시작하기"}
         </button>
-        <p className="text-center text-xs text-slate-400 mt-1">
-          처음 입력한 닉네임으로 자동 가입됩니다
-        </p>
+
+        <button onClick={onGoLogin} className="text-center text-sm font-bold text-slate-500 py-2">
+          이미 계정이 있으신가요? <span className="underline text-indigo-600">로그인</span>
+        </button>
       </div>
     </div>
   );
 }
 
 // ============================================================
+// 화면 2-2: 비밀번호 찾기 (아이디 확인 → 이름·학년·악기로 본인확인)
+// ============================================================
+function ForgotPasswordScreen({ initialUsername, onGoLogin }) {
+  const [step, setStep] = useState("username"); // username | verify | done
+  const [username, setUsername] = useState(initialUsername || "");
+  const [name, setName] = useState("");
+  const [grade, setGrade] = useState(GRADES[0]);
+  const [instrument, setInstrument] = useState(INSTRUMENTS[0]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleFindAccount = async () => {
+    if (!username.trim()) return;
+    setLoading(true);
+    setError("");
+    try {
+      await fetchResetVerifyInfo(username.trim());
+      setStep("verify");
+    } catch (e) {
+      setError(e.message || "가입 정보를 찾을 수 없어요.");
+    }
+    setLoading(false);
+  };
+
+  const handleVerify = async () => {
+    if (!name.trim()) {
+      setError("이름을 입력해주세요.");
+      return;
+    }
+    setLoading(true);
+    setError("");
+    try {
+      await verifyIdentityAndRequestReset(username.trim(), { name: name.trim(), grade, instrument });
+      setStep("done");
+    } catch (e) {
+      setError(e.message || "본인확인에 실패했어요.");
+    }
+    setLoading(false);
+  };
+
+  const fieldWrap =
+    "flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 focus-within:ring-2 focus-within:ring-indigo-400 transition";
+  const selectCls = "flex-1 bg-transparent outline-none text-slate-800 text-sm appearance-none";
+
+  return (
+    <div
+      className="absolute inset-0 flex flex-col px-6 pt-6 pb-8 overflow-y-auto"
+      style={{ background: "linear-gradient(160deg, #f8faff 0%, #eef2ff 100%)" }}
+    >
+      <button
+        onClick={onGoLogin}
+        aria-label="뒤로"
+        className="w-9 h-9 flex items-center justify-center rounded-xl text-slate-500 -ml-1 mb-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+      >
+        <ChevronLeft size={22} />
+      </button>
+
+      <div className="mb-6">
+        <h2 className="text-xl font-black text-slate-800">비밀번호 찾기</h2>
+        <p className="text-sm text-slate-500 mt-1">
+          {step === "username" && "먼저 아이디를 입력해주세요"}
+          {step === "verify" && "본인확인을 위해 가입 시 정보를 정확히 선택해주세요"}
+          {step === "done" && "본인확인이 완료됐어요"}
+        </p>
+      </div>
+
+      {step === "username" && (
+        <div className="flex flex-col gap-3">
+          <div className={fieldWrap}>
+            <User size={18} className="text-slate-400 shrink-0" />
+            <input
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="아이디"
+              maxLength={20}
+              autoCapitalize="none"
+              className="flex-1 bg-transparent outline-none text-slate-800 placeholder-slate-400 text-sm"
+            />
+          </div>
+          {error && <p className="text-xs text-rose-500 px-1">{error}</p>}
+          <button
+            onClick={handleFindAccount}
+            disabled={!username.trim() || loading}
+            className={`mt-2 flex items-center justify-center gap-2 rounded-2xl py-4 font-bold text-sm transition ${
+              username.trim() && !loading
+                ? "bg-indigo-600 text-white shadow-lg shadow-indigo-200 active:scale-[0.98]"
+                : "bg-slate-200 text-slate-400"
+            }`}
+          >
+            {loading ? <Loader2 size={18} className="animate-spin" /> : "다음"}
+          </button>
+        </div>
+      )}
+
+      {step === "verify" && (
+        <div className="flex flex-col gap-3">
+          <div className={fieldWrap}>
+            <User size={18} className="text-slate-400 shrink-0" />
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="가입할 때 입력한 이름"
+              maxLength={20}
+              className="flex-1 bg-transparent outline-none text-slate-800 placeholder-slate-400 text-sm"
+            />
+          </div>
+          <div className={fieldWrap}>
+            <GraduationCap size={18} className="text-slate-400 shrink-0" />
+            <select value={grade} onChange={(e) => setGrade(e.target.value)} className={selectCls}>
+              {GRADES.map((g) => (
+                <option key={g} value={g}>{g}</option>
+              ))}
+            </select>
+          </div>
+          <div className={fieldWrap}>
+            <Music size={18} className="text-slate-400 shrink-0" />
+            <select value={instrument} onChange={(e) => setInstrument(e.target.value)} className={selectCls}>
+              {INSTRUMENTS.map((i) => (
+                <option key={i} value={i}>{i}</option>
+              ))}
+            </select>
+          </div>
+
+          {error && <p className="text-xs text-rose-500 px-1">{error}</p>}
+
+          <button
+            onClick={handleVerify}
+            disabled={loading}
+            className={`mt-2 flex items-center justify-center gap-2 rounded-2xl py-4 font-bold text-sm transition ${
+              !loading
+                ? "bg-indigo-600 text-white shadow-lg shadow-indigo-200 active:scale-[0.98]"
+                : "bg-slate-200 text-slate-400"
+            }`}
+          >
+            {loading ? <Loader2 size={18} className="animate-spin" /> : "본인확인 완료"}
+          </button>
+        </div>
+      )}
+
+      {step === "done" && (
+        <div className="flex flex-col items-center text-center gap-4 mt-6">
+          <div className="w-16 h-16 rounded-3xl bg-emerald-50 flex items-center justify-center">
+            <Check size={28} className="text-emerald-500" />
+          </div>
+          <div>
+            <p className="text-sm font-bold text-slate-700">재설정 요청이 접수됐어요</p>
+            <p className="text-xs text-slate-500 mt-2 leading-relaxed">
+              비밀번호 재설정은 클럽 관리자가 확인 후 처리해줘요.
+              <br />
+              관리자에게 아이디 <span className="font-bold text-slate-700">{username}</span>로
+              문의해주세요.
+            </p>
+          </div>
+          <button
+            onClick={onGoLogin}
+            className="mt-2 px-6 py-3 rounded-2xl bg-slate-100 text-slate-600 text-sm font-bold"
+          >
+            로그인 화면으로
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+// ============================================================
 // [탭 1] 예약 — 방 선택 + 날짜 이동 + 시간 슬롯 그리드
 // ============================================================
-function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDate, onBack }) {
+function ReserveSlots({ nickname, isAdmin, reservations, closures, bookingOpenConfig, onReserve, onCancel, onCancelSeries, date, setDate, onBack }) {
   const [roomId, setRoomId] = useState(ROOMS[0].id);
   const [pendingSlot, setPendingSlot] = useState(null); // 예약 확인 모달용
+  const [selectedReason, setSelectedReason] = useState(REASONS[0].id); // 예약 사유 단일 선택
+  const [recurring, setRecurring] = useState(false); // 매주 반복 예약 체크
+  const [showRecurringConfirm, setShowRecurringConfirm] = useState(false); // 반복 예약 경고 확인창
   const [pendingCancel, setPendingCancel] = useState(null); // 취소 확인 모달용
   const [now, setNow] = useState(() => new Date());
 
@@ -365,15 +1021,15 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
     d.setHours(0, 0, 0, 0);
     return d;
   }, []);
-  const maxDate = useMemo(() => addDays(todayStart, 35), [todayStart]); // 최대 약 5주 앞까지 탐색
+  const maxDate = useMemo(() => addDays(todayStart, isAdmin ? 180 : 35), [todayStart, isAdmin]); // 관리자는 약 6개월 앞까지
 
   const dateKey = toDateKey(date);
   const room = ROOMS.find((r) => r.id === roomId);
   const dayMap = reservations?.[roomId]?.[dateKey] || {};
 
   // 보고 있는 날짜가 속한 주의 오픈 정보
-  const weekOpen = isBookingOpen(date, now);
-  const openTime = getBookingOpenTime(date);
+  const weekOpen = isBookingOpen(date, now, bookingOpenConfig);
+  const openTime = getBookingOpenTime(date, bookingOpenConfig);
   const countdown = formatCountdown(openTime, now);
   const weekStart = getWeekStart(date);
   const weekEnd = getWeekEnd(date);
@@ -381,21 +1037,63 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
   const canGoPrev = dateKey > toDateKey(todayStart);
   const canGoNext = dateKey < toDateKey(maxDate);
 
-  // 슬롯 하나의 상태 판정: mine / taken / past / locked / available
+  // 이 방·이 날짜가 관리자에 의해 휴관 처리됐는지
+  const closure = findClosure(closures, roomId, dateKey);
+
+  // 슬롯 하나의 상태 판정: mine / taken / past / locked / closed(휴관) / available
+  // 관리자는 오픈 전(locked) 기간이어도 예약 가능 — 단, 휴관은 예외 없이 막음
   const getSlotState = (slot) => {
     const res = dayMap[slot.id];
     if (res) return res.owner === nickname ? "mine" : "taken";
     const slotStart = new Date(date);
     slotStart.setHours(slot.start, 0, 0, 0);
     if (slotStart.getTime() <= now.getTime()) return "past";
-    if (!weekOpen) return "locked";
+    if (closure) return "closed";
+    if (!weekOpen && !isAdmin) return "locked";
     return "available";
   };
 
   const confirmReserve = () => {
     if (!pendingSlot) return;
-    onReserve(roomId, dateKey, pendingSlot.id);
+    onReserve(roomId, dateKey, pendingSlot.id, selectedReason);
     setPendingSlot(null);
+  };
+
+  // 매주 반복 예약: 이번 주 포함 4주치를 순서대로 예약 시도 (일부가 이미 차 있어도 나머지는 진행)
+  const confirmRecurringReserve = async () => {
+    if (!pendingSlot) return;
+    const seriesId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const weekDates = [0, 1, 2, 3].map((i) => addDays(date, i * 7));
+    const myUid = auth.currentUser?.uid;
+    let successCount = 0;
+    const failedByOthers = [];
+    const failedByMine = [];
+    for (let i = 0; i < weekDates.length; i++) {
+      const dk = toDateKey(weekDates[i]);
+      const result = await onReserve(
+        roomId,
+        dk,
+        pendingSlot.id,
+        selectedReason,
+        { recurring: true, seriesId },
+        { silent: true }
+      );
+      if (result?.committed) {
+        successCount++;
+      } else {
+        const conflictOwnerUid = result?.snapshot?.val()?.ownerUid;
+        if (conflictOwnerUid && conflictOwnerUid === myUid) failedByMine.push(i + 1);
+        else failedByOthers.push(i + 1);
+      }
+    }
+    setShowRecurringConfirm(false);
+    setPendingSlot(null);
+    if (failedByOthers.length > 0 || failedByMine.length > 0) {
+      const parts = [`${successCount}주 예약이 완료됐어요.`];
+      if (failedByOthers.length > 0) parts.push(`${failedByOthers.join(", ")}주차는 이미 다른 분이 예약해서 건너뛰었어요.`);
+      if (failedByMine.length > 0) parts.push(`${failedByMine.join(", ")}주차는 이미 본인이 예약하신 상태라 건너뛰었어요.`);
+      alert(parts.join(" "));
+    }
   };
 
   // 색·아이콘·글자를 함께 쓰는 범례 (색만으로 구분하지 않도록)
@@ -485,6 +1183,19 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
             <Check size={18} className="text-emerald-600 shrink-0" />
             <p className="text-sm font-bold text-emerald-800">예약이 열려 있어요</p>
           </div>
+        ) : isAdmin ? (
+          <div
+            className="flex items-start gap-2.5 rounded-2xl px-4 py-3 bg-indigo-50 ring-1 ring-indigo-200"
+            role="status"
+          >
+            <ShieldCheck size={18} className="text-indigo-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-bold text-indigo-800">관리자 권한으로 미리 예약할 수 있어요</p>
+              <p className="text-xs text-indigo-700 mt-0.5">
+                일반 회원은 {formatOpenMoment(openTime)}부터 예약할 수 있어요
+              </p>
+            </div>
+          </div>
         ) : (
           <div
             className="flex items-start gap-2.5 rounded-2xl px-4 py-3 bg-amber-50 ring-1 ring-amber-200"
@@ -494,14 +1205,14 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
             <div>
               <p className="text-sm font-bold text-amber-800">아직 예약 전이에요</p>
               <p className="text-xs text-amber-700 mt-0.5">
-                {mdLabel(openTime)} (일) 오전 11시 오픈
+                {formatOpenMoment(openTime)} 오픈
                 {countdown && <span className="font-bold"> · {countdown}</span>}
               </p>
             </div>
           </div>
         )}
         <p className="text-[11px] text-slate-400 mt-1.5 px-1">
-          예약은 매주 일요일 오전 11시에 다음 한 주(월~일)가 함께 열려요.
+          예약은 {formatOpenRuleLabel(bookingOpenConfig)}에 다음 한 주(월~일)가 함께 열려요.
         </p>
       </div>
 
@@ -530,6 +1241,7 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
               mine: "bg-indigo-600 ring-1 ring-indigo-600 shadow-md shadow-indigo-200",
               taken: "bg-slate-100 ring-1 ring-slate-200",
               locked: "bg-amber-50 ring-1 ring-amber-200",
+              closed: "bg-rose-50 ring-1 ring-rose-200",
               past: "bg-slate-50 ring-1 ring-slate-100",
             }[state];
 
@@ -538,19 +1250,31 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
               mine: "text-white",
               taken: "text-slate-500",
               locked: "text-amber-800",
+              closed: "text-rose-700",
               past: "text-slate-400",
             }[state];
 
             const ariaLabel = `${slot.start}시부터 ${slot.start + 1}시, ${
-              { available: "예약 가능", mine: "내 예약, 누르면 취소", taken: `예약 마감, ${res?.owner}`, locked: "오픈 예정", past: "지난 시간" }[state]
+              {
+                available: "예약 가능",
+                mine: "내 예약, 누르면 취소",
+                taken: `예약 마감, ${res?.owner}`,
+                locked: "오픈 예정",
+                closed: `휴관: ${closure?.reason || ""}`,
+                past: "지난 시간",
+              }[state]
             }`;
 
             return (
               <button
                 key={slot.id}
                 onClick={() => {
-                  if (state === "available") setPendingSlot(slot);
-                  else if (state === "mine") setPendingCancel(slot);
+                  if (state === "available") {
+                    setPendingSlot(slot);
+                    setSelectedReason(REASONS[0].id);
+                    setRecurring(false);
+                  }
+                  else if (state === "mine") setPendingCancel({ ...slot, recurring: !!res?.recurring, seriesId: res?.seriesId || null });
                 }}
                 disabled={!tappable}
                 aria-label={ariaLabel}
@@ -559,6 +1283,8 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
                 <div className="flex items-center gap-3">
                   {state === "locked" ? (
                     <Lock size={17} className="text-amber-500 shrink-0" />
+                  ) : state === "closed" ? (
+                    <Construction size={17} className="text-rose-500 shrink-0" />
                   ) : (
                     <Clock
                       size={17}
@@ -576,13 +1302,20 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
 
                 {/* 우측 상태 표시: 색에 더해 글자/아이콘으로도 명시 */}
                 {state === "mine" ? (
-                  <span className="flex items-center gap-1 text-xs font-bold text-white">
+                  <span className="flex items-center gap-1.5 text-xs font-bold text-white">
+                    {res?.reason && (
+                      <span className={`w-2 h-2 rounded-full ${reasonOf(res.reason).dot}`} aria-hidden="true" />
+                    )}
                     내 예약 <Trash2 size={14} />
                   </span>
                 ) : state === "taken" ? (
                   <span className="flex items-center gap-1.5 text-xs font-bold text-slate-500">
+                    {res?.reason && (
+                      <span className={`w-2 h-2 rounded-full ${reasonOf(res.reason).dot}`} aria-hidden="true" />
+                    )}
                     <span className="text-base leading-none">{res.avatar || "🧑‍💻"}</span>
                     {res.owner}
+                    {res.recurring && <span className="opacity-70">(정기)</span>}
                   </span>
                 ) : state === "available" ? (
                   <span className="flex items-center gap-1 text-xs font-bold text-indigo-600">
@@ -590,6 +1323,8 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
                   </span>
                 ) : state === "locked" ? (
                   <span className="text-xs font-bold text-amber-600">오픈 예정</span>
+                ) : state === "closed" ? (
+                  <span className="text-xs font-bold text-rose-600">휴관</span>
                 ) : (
                   <span className="text-xs font-bold text-slate-400">지난 시간</span>
                 )}
@@ -598,6 +1333,17 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
           })}
         </div>
       </div>
+
+      {/* 휴관 안내 배너 */}
+      {closure && (
+        <div className="mx-4 mb-3 flex items-start gap-2 bg-rose-50 ring-1 ring-rose-200 rounded-2xl px-4 py-3">
+          <AlertTriangle size={16} className="text-rose-500 shrink-0 mt-0.5" />
+          <div>
+            <p className="text-xs font-bold text-rose-700">이 날은 예약이 제한돼요</p>
+            <p className="text-[11px] text-rose-600 mt-0.5">{closure.reason || "관리자에 의해 휴관 처리됐어요."}</p>
+          </div>
+        </div>
+      )}
 
       {/* 예약 확인 모달 */}
       {pendingSlot && (
@@ -619,6 +1365,65 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
               <Row label="날짜" value={formatHeaderDate(date)} />
               <Row label="시간" value={pendingSlot.label} />
             </div>
+
+            {/* 예약 사유 (단일 선택) */}
+            <p className="text-xs font-bold text-slate-500 mt-4 mb-2 px-1">예약 사유</p>
+            <div
+              role="radiogroup"
+              aria-label="예약 사유 선택"
+              className="flex flex-col gap-1.5 bg-slate-50 rounded-2xl p-2"
+            >
+              {REASONS.map((r) => {
+                const checked = selectedReason === r.id;
+                return (
+                  <button
+                    key={r.id}
+                    role="radio"
+                    aria-checked={checked}
+                    onClick={() => setSelectedReason(r.id)}
+                    className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                      checked ? "bg-white ring-1 ring-indigo-300" : "hover:bg-white/60"
+                    }`}
+                  >
+                    {/* 단일 선택 라디오 동그라미 */}
+                    <span
+                      className={`w-5 h-5 rounded-full shrink-0 flex items-center justify-center ring-1 ${
+                        checked ? "ring-indigo-500" : "ring-slate-300"
+                      }`}
+                    >
+                      {checked && <span className={`w-2.5 h-2.5 rounded-full ${r.dot}`} />}
+                    </span>
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${r.dot}`} aria-hidden="true" />
+                    <span className={`text-sm font-semibold ${checked ? "text-slate-800" : "text-slate-600"}`}>
+                      {r.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 매주 반복 예약 체크박스 */}
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={recurring}
+              onClick={() => setRecurring((v) => !v)}
+              className={`w-full flex items-center gap-3 rounded-2xl px-3 py-3 mt-3 ring-1 transition ${
+                recurring ? "bg-indigo-50 ring-indigo-300" : "bg-slate-50 ring-slate-200"
+              }`}
+            >
+              <span
+                className={`w-5 h-5 rounded-md shrink-0 flex items-center justify-center ring-1 ${
+                  recurring ? "bg-indigo-600 ring-indigo-600" : "bg-white ring-slate-300"
+                }`}
+              >
+                {recurring && <Check size={13} className="text-white" />}
+              </span>
+              <span className="text-sm font-semibold text-slate-700 text-left">
+                매 주 이 시간 예약하기
+              </span>
+            </button>
+
             <div className="mt-5 flex gap-3">
               <button
                 onClick={() => setPendingSlot(null)}
@@ -627,7 +1432,10 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
                 닫기
               </button>
               <button
-                onClick={confirmReserve}
+                onClick={() => {
+                  if (recurring) setShowRecurringConfirm(true);
+                  else confirmReserve();
+                }}
                 className="flex-1 py-4 rounded-2xl bg-indigo-600 text-white font-bold text-sm shadow-lg shadow-indigo-200 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
               >
                 예약하기
@@ -637,18 +1445,38 @@ function ReserveSlots({ nickname, reservations, onReserve, onCancel, date, setDa
         </div>
       )}
 
+      {/* 반복 예약 경고 확인창 */}
+      <ConfirmSheet
+        open={showRecurringConfirm}
+        title="매주 반복 예약할까요?"
+        desc={
+          pendingSlot
+            ? `해당 예약이 4주 동안 매주 ${WEEKDAYS[date.getDay()]}요일 ${pendingSlot.label}에 자동으로 추가돼요.`
+            : ""
+        }
+        confirmLabel="확인"
+        onConfirm={confirmRecurringReserve}
+        onClose={() => setShowRecurringConfirm(false)}
+      />
+
       {/* 취소 확인창 */}
       <ConfirmSheet
         open={!!pendingCancel}
-        title="이 예약을 취소할까요?"
+        title={pendingCancel?.recurring ? "정기예약 전체를 취소할까요?" : "이 예약을 취소할까요?"}
         desc={
           pendingCancel
-            ? `${room?.name} · ${formatHeaderDate(date)} · ${pendingCancel.label}`
+            ? pendingCancel.recurring
+              ? `${room?.name} · ${pendingCancel.label} · 이 정기예약은 4주 전체가 함께 취소돼요.`
+              : `${room?.name} · ${formatHeaderDate(date)} · ${pendingCancel.label}`
             : ""
         }
-        confirmLabel="예약 취소"
+        confirmLabel={pendingCancel?.recurring ? "전체 취소" : "예약 취소"}
         onConfirm={() => {
-          onCancel(roomId, dateKey, pendingCancel.id);
+          if (pendingCancel.recurring && pendingCancel.seriesId) {
+            onCancelSeries(pendingCancel.seriesId);
+          } else {
+            onCancel(roomId, dateKey, pendingCancel.id);
+          }
           setPendingCancel(null);
         }}
         onClose={() => setPendingCancel(null)}
@@ -704,29 +1532,387 @@ function ConfirmSheet({ open, title, desc, confirmLabel = "확인", onConfirm, o
 }
 
 // ============================================================
+// 도움말 & 문의 챗봇 위젯 (로그인 화면 / 메인 화면 우하단 동그라미)
+// ============================================================
+const HELP_FAQ = [
+  { q: "회원가입은 어떻게 하나요?", a: "로그인 화면에서 '회원가입'을 눌러 이름·학년·악기·아이디·비밀번호를 입력하면 바로 가입돼요." },
+  { q: "예약은 어떻게 하나요?", a: "메뉴에서 '예약하기'를 눌러 요일을 고르고, 방과 시간을 선택한 뒤 사유를 골라 예약하면 돼요. 예약은 매주 정해진 시각에 다음 한 주가 함께 열려요." },
+  { q: "예약을 취소하려면?", a: "'예약하기'에서 내 예약(파란 슬롯)을 누르거나, '예약 확인하기'에서 취소 버튼을 누르면 확인창이 뜨고, 확인하면 취소돼요." },
+  { q: "매주 반복 예약도 되나요?", a: "예약할 때 '매 주 이 시간 예약하기'를 체크하면 같은 요일·시간으로 4주치가 한 번에 예약돼요." },
+  { q: "캘린더는 어떻게 쓰나요?", a: "메뉴의 '캘린더 보기'에서 행사(보라)·시험(주황)·예약(초록)을 색으로 구분해 볼 수 있어요. 날짜를 누르면 그날 일정이 팝업으로 뜨고, '수정하기'로 행사·시험을 추가·수정할 수 있어요(예약은 예약 화면에서만 변경 가능)." },
+  { q: "알림 탭은 뭔가요?", a: "오늘부터 예정된 내 예약과 앞으로 2주 안의 행사·시험을 모아 보여줘요. 실제 휴대폰 푸시 알림은 아직 지원하지 않고, 앱 안에서 확인하는 알림 목록이에요." },
+  { q: "내 정보에서는 뭘 할 수 있나요?", a: "프로필 수정(아이디·학년·악기 변경, 이름은 고정), 비밀번호 변경, 알림 수신 여부 설정, 계정 삭제, 로그아웃을 할 수 있어요." },
+  { q: "비밀번호를 잊어버렸어요", a: "로그인을 2번 틀리면 '비밀번호를 잊어버리셨나요?' 링크가 나타나요. 아이디와 본인 정보(이름·학년·악기)를 확인하면 관리자에게 재설정 요청이 접수돼요." },
+  { q: "휴면 계정이 뭔가요?", a: "활동이 뜸한 회원은 관리자가 휴면 처리할 수 있어요. 휴면 상태에서는 조회는 되지만 새 예약은 할 수 없으니, 다시 쓰고 싶으면 관리자에게 문의해주세요." },
+];
+
+// kind: "support"(일반 문의) | "bug"(버그 제보) — 저장되는 위치만 다르고 나머지 로직은 동일
+async function sendHelpMessage(kind, { nickname, contact, message }) {
+  const path = kind === "bug" ? "clubRoomScheduler/bugReports" : "clubRoomScheduler/supportMessages";
+  const listRef = ref(db, path);
+  const newRef = push(listRef); // 로컬에서 즉시 고유 키 생성 → 나중에 답변 확인용으로 기억해둠
+  await set(newRef, {
+    from: nickname || contact || "익명",
+    message,
+    uid: auth.currentUser?.uid || null,
+    createdAt: Date.now(),
+  });
+  return newRef.key;
+}
+
+// 이 기기에서 보낸 문의/버그제보 id들을 기억해뒀다가, 위젯을 다시 열 때 답변이 달렸는지 확인하는 데 씀
+const MY_INQUIRIES_KEY = "clubroom_my_inquiries";
+const loadMyInquiryIds = () => {
+  try {
+    const raw = localStorage.getItem(MY_INQUIRIES_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+};
+const saveMyInquiryIds = (entries) => {
+  try {
+    localStorage.setItem(MY_INQUIRIES_KEY, JSON.stringify(entries.slice(-30)));
+  } catch {
+    /* 무시 */
+  }
+};
+const addMyInquiryId = (kind, id) => {
+  if (!id) return;
+  saveMyInquiryIds([...loadMyInquiryIds(), { kind, id }]);
+};
+
+// ---------- PWA 설치 안내 배너 ----------
+// 카카오톡 등 인앱 브라우저나, 매니페스트 설치를 지원하지 않는 브라우저(데스크톱 파이어폭스)를
+// 감지해서, "홈 화면에 추가"가 아예 불가능한 상황임을 미리 안내한다.
+function detectPwaInstallBlock() {
+  if (typeof navigator === "undefined") return { blocked: false };
+
+  // 이미 설치된 PWA로 실행 중이면 안내할 필요 없음
+  const isStandalone =
+    (typeof window !== "undefined" && window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+    window.navigator.standalone === true;
+  if (isStandalone) return { blocked: false };
+
+  const ua = navigator.userAgent || "";
+
+  // 자주 쓰는 인앱 브라우저(웹뷰) 목록 — 엔진은 같아도 "홈 화면에 추가" UI 자체가 빠져 있음
+  const IN_APP_PATTERNS = [
+    { name: "카카오톡", re: /KAKAOTALK/i },
+    { name: "인스타그램", re: /Instagram/i },
+    { name: "페이스북", re: /FBAN|FBAV|FB_IAB/i },
+    { name: "라인", re: /\bLine\// },
+    { name: "네이버 앱", re: /NAVER\(inapp/i },
+    { name: "밴드", re: /BAND\// },
+  ];
+  const matched = IN_APP_PATTERNS.find((p) => p.re.test(ua));
+  if (matched) return { blocked: true, reason: "inapp", appName: matched.name };
+
+  // 데스크톱 파이어폭스는 매니페스트 기반 설치를 지원하지 않음(확장 프로그램 필요)
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isAndroid = /Android/i.test(ua);
+  const isDesktop = !isIOS && !isAndroid;
+  const isFirefox = /Firefox/i.test(ua) && !/FxiOS/i.test(ua);
+  if (isDesktop && isFirefox) return { blocked: true, reason: "desktop-firefox" };
+
+  return { blocked: false };
+}
+
+function PwaInstallGuideBanner() {
+  const ctx = useMemo(() => detectPwaInstallBlock(), []);
+  const [dismissed, setDismissed] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  if (dismissed || !ctx.blocked) return null;
+
+  const handleCopyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      /* 클립보드 접근 실패 시 무시(구형 브라우저 등) */
+    }
+  };
+
+  const message =
+    ctx.reason === "inapp"
+      ? `${ctx.appName} 안에서는 앱 설치가 안 돼요. 오른쪽 위 메뉴(⋯)에서 "다른 브라우저로 열기"를 선택해주세요.`
+      : "이 브라우저에서는 홈 화면 설치가 지원되지 않아요. 크롬이나 엣지로 열면 설치할 수 있어요.";
+
+  return (
+    <div className="relative z-40 mx-4 mt-3 mb-1 bg-amber-50 ring-1 ring-amber-200 rounded-2xl px-4 py-3 shadow-sm shrink-0">
+      <div className="flex items-start gap-2">
+        <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+        <div className="flex-1 min-w-0">
+          <p className="text-xs font-bold text-amber-800">앱 설치가 안 되는 화면이에요</p>
+          <p className="text-[11px] text-amber-700 mt-1 leading-relaxed">{message}</p>
+          <div className="flex items-center gap-2 mt-2">
+            <button
+              onClick={handleCopyLink}
+              className="text-[11px] font-bold text-white bg-amber-600 px-3 py-1.5 rounded-lg active:scale-95"
+            >
+              {copied ? "복사됐어요!" : "링크 복사하기"}
+            </button>
+            <button
+              onClick={() => setDismissed(true)}
+              className="text-[11px] font-bold text-amber-600 px-2 py-1.5"
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function HelpChatWidget({ nickname }) {
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState("support"); // support(일반 문의) | bug(버그 제보)
+  const [messages, setMessages] = useState([
+    { sender: "bot", text: "안녕하세요! 무엇을 도와드릴까요? 아래 버튼을 눌러보시거나, 궁금한 점을 직접 남겨 관리자에게 보낼 수 있어요." },
+  ]);
+  const [input, setInput] = useState("");
+  const [contact, setContact] = useState("");
+  const [sending, setSending] = useState(false);
+
+  const askFaq = (item) => {
+    setMessages((m) => [...m, { sender: "user", text: item.q }, { sender: "bot", text: item.a }]);
+  };
+
+  const handleSend = async () => {
+    const text = input.trim();
+    if (!text || sending) return;
+    setMessages((m) => [...m, { sender: "user", text }]);
+    setInput("");
+    setSending(true);
+    try {
+      const id = await sendHelpMessage(mode, { nickname, contact: contact.trim(), message: text });
+      addMyInquiryId(mode, id);
+      setMessages((m) => [
+        ...m,
+        {
+          sender: "bot",
+          text:
+            mode === "bug"
+              ? "버그 제보가 접수됐어요. 확인 후 조치할게요. 알려주셔서 감사해요!"
+              : "문의가 접수됐어요. 관리자가 확인 후 답변드릴게요.",
+        },
+      ]);
+    } catch {
+      setMessages((m) => [...m, { sender: "bot", text: "접수에 실패했어요. 잠시 후 다시 시도해주세요." }]);
+    }
+    setSending(false);
+  };
+
+  // 위젯을 열 때마다, 이 기기에서 과거에 보낸 문의/버그제보 중 답변이 달린 게 있는지 확인
+  useEffect(() => {
+    if (!open) return;
+    const entries = loadMyInquiryIds();
+    if (entries.length === 0) return;
+    let cancelled = false;
+    (async () => {
+      const stillPending = [];
+      for (const entry of entries) {
+        const path = entry.kind === "bug" ? "bugReports" : "supportMessages";
+        try {
+          const snap = await get(ref(db, `clubRoomScheduler/${path}/${entry.id}`));
+          const val = snap.val();
+          if (val && val.reply) {
+            if (!cancelled) {
+              const prefix = entry.kind === "bug" ? "[버그 제보 답변]" : "[관리자 답변]";
+              setMessages((m) => [...m, { sender: "bot", text: `${prefix} ${val.reply}` }]);
+            }
+          } else if (val) {
+            stillPending.push(entry); // 아직 답변 전 — 계속 지켜봄
+          }
+          // val이 없으면(관리자가 처리 완료로 지움) 더 이상 추적하지 않음
+        } catch {
+          stillPending.push(entry); // 조회 실패 시 다음에 다시 시도
+        }
+      }
+      if (!cancelled) saveMyInquiryIds(stillPending);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        onClick={() => setOpen(true)}
+        aria-label="도움말 및 문의 열기"
+        className="absolute bottom-6 right-6 w-14 h-14 rounded-full bg-indigo-600 text-white shadow-lg shadow-indigo-300/50 flex items-center justify-center active:scale-95 z-40"
+      >
+        <MessageCircle size={26} />
+      </button>
+
+      {open && (
+        <div
+          className="absolute inset-0 z-50 flex items-end justify-center bg-black/40"
+          role="dialog"
+          aria-modal="true"
+          aria-label="도움말 및 문의"
+          onClick={() => setOpen(false)}
+        >
+          <div
+            className="w-full bg-white rounded-t-3xl flex flex-col animate-[slideUp_.2s_ease]"
+            style={{ maxHeight: "82%" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 pt-5 pb-3 border-b border-slate-100 shrink-0">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-indigo-50 flex items-center justify-center">
+                  <Bot size={18} className="text-indigo-600" />
+                </div>
+                <p className="text-base font-black text-slate-800">도움말 & 문의</p>
+              </div>
+              <button
+                onClick={() => setOpen(false)}
+                aria-label="닫기"
+                className="w-8 h-8 flex items-center justify-center rounded-full text-slate-400 hover:bg-slate-100"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-2">
+              {messages.map((m, i) => (
+                <div key={i} className={`flex ${m.sender === "user" ? "justify-end" : "justify-start"}`}>
+                  <div
+                    className={`max-w-[80%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed ${
+                      m.sender === "user" ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-700"
+                    }`}
+                  >
+                    {m.text}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="px-4 pb-2 pt-1 shrink-0 flex flex-wrap gap-1.5">
+              {HELP_FAQ.map((item, idx) => (
+                <button
+                  key={idx}
+                  onClick={() => askFaq(item)}
+                  className="text-xs font-semibold text-indigo-600 bg-indigo-50 px-3 py-1.5 rounded-full active:scale-95"
+                >
+                  {item.q}
+                </button>
+              ))}
+            </div>
+
+            <div className="px-4 pb-5 pt-2 border-t border-slate-100 shrink-0">
+              {/* 일반 문의 / 버그 제보 모드 전환 */}
+              <div className="grid grid-cols-2 gap-1.5 bg-slate-100 rounded-xl p-1 mb-2.5">
+                <button
+                  onClick={() => setMode("support")}
+                  className={`py-2 rounded-lg text-xs font-bold transition ${
+                    mode === "support" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500"
+                  }`}
+                >
+                  일반 문의
+                </button>
+                <button
+                  onClick={() => setMode("bug")}
+                  className={`py-2 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1 ${
+                    mode === "bug" ? "bg-white text-rose-600 shadow-sm" : "text-slate-500"
+                  }`}
+                >
+                  🐛 버그 제보
+                </button>
+              </div>
+
+              {!nickname && (
+                <input
+                  value={contact}
+                  onChange={(e) => setContact(e.target.value)}
+                  placeholder="이름 또는 연락처 (선택)"
+                  className="w-full mb-2 bg-slate-50 rounded-xl px-3 py-2 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+                />
+              )}
+              <div className="flex items-center gap-2">
+                <input
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleSend();
+                  }}
+                  placeholder={
+                    mode === "bug"
+                      ? "어떤 화면에서 무슨 문제가 있었는지 적어주세요"
+                      : "관리자에게 궁금한 점을 남겨보세요"
+                  }
+                  className="flex-1 bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+                />
+                <button
+                  onClick={handleSend}
+                  disabled={!input.trim() || sending}
+                  aria-label="전송"
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                    !input.trim() || sending
+                      ? "bg-slate-200 text-slate-400"
+                      : mode === "bug"
+                      ? "bg-rose-600 text-white active:scale-95"
+                      : "bg-indigo-600 text-white active:scale-95"
+                  }`}
+                >
+                  <Send size={16} />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ============================================================
 // [탭 2] 내 예약 — 내가 잡은 예약 모아보기
 // ============================================================
-function MyReservationsTab({ nickname, reservations, onCancel }) {
-  const [pendingCancel, setPendingCancel] = useState(null); // 취소 확인 모달용
+function MyReservationsTab({ nickname, reservations, onCancel, onCancelSeries }) {
+  const [pendingCancel, setPendingCancel] = useState(null); // 단일(비정기) 예약 취소 확인용
+  const [groupSheet, setGroupSheet] = useState(null); // 정기예약 관리 시트 대상
+  const [pendingDateCancel, setPendingDateCancel] = useState(null); // 그룹 내 특정 날짜만 취소 확인용
+  const [pendingSeriesCancel, setPendingSeriesCancel] = useState(null); // 그룹 전체 취소 확인용
 
-  // reservations 트리를 평탄화해서 내 예약만 추출
-  const myList = useMemo(() => {
-    const out = [];
+  // reservations 트리를 평탄화한 뒤, 정기예약(seriesId 공유)은 하나로 묶음
+  const groups = useMemo(() => {
+    const map = new Map();
     Object.entries(reservations || {}).forEach(([roomId, byDate]) => {
       Object.entries(byDate).forEach(([dateKey, bySlot]) => {
         Object.entries(bySlot).forEach(([slotId, res]) => {
-          if (res.owner === nickname) {
-            const room = ROOMS.find((r) => r.id === roomId);
-            const slot = SLOTS.find((s) => s.id === slotId);
-            out.push({ roomId, dateKey, slotId, roomName: room?.name, slotLabel: slot?.label });
+          if (res.owner !== nickname) return;
+          const room = ROOMS.find((r) => r.id === roomId);
+          const slot = SLOTS.find((s) => s.id === slotId);
+          const dateItem = { roomId, dateKey, slotId, roomName: room?.name, slotLabel: slot?.label };
+          const recurring = !!res.recurring && !!res.seriesId;
+          const key = recurring ? `series-${res.seriesId}` : `single-${roomId}-${dateKey}-${slotId}`;
+          if (!map.has(key)) {
+            map.set(key, {
+              key,
+              recurring,
+              seriesId: res.seriesId || null,
+              roomName: room?.name,
+              slotLabel: slot?.label,
+              dates: [],
+            });
           }
+          map.get(key).dates.push(dateItem);
         });
       });
     });
-    return out.sort((a, b) => (a.dateKey + a.slotId).localeCompare(b.dateKey + b.slotId));
+    const list = Array.from(map.values());
+    list.forEach((g) => g.dates.sort((a, b) => a.dateKey.localeCompare(b.dateKey)));
+    return list.sort((a, b) => (a.dates[0]?.dateKey || "").localeCompare(b.dates[0]?.dateKey || ""));
   }, [reservations, nickname]);
 
-  if (myList.length === 0) {
+  const mdShort = (dateKey) => `${dateKey.slice(5, 7).replace(/^0/, "")}월 ${dateKey.slice(8, 10).replace(/^0/, "")}일`;
+
+  if (groups.length === 0) {
     return (
       <EmptyState
         icon={<Calendar size={28} className="text-slate-300" />}
@@ -739,22 +1925,26 @@ function MyReservationsTab({ nickname, reservations, onCancel }) {
   return (
     <div className="flex-1 overflow-y-auto px-4 py-4">
       <div className="flex flex-col gap-2.5">
-        {myList.map((item) => (
-          <div
-            key={`${item.roomId}-${item.dateKey}-${item.slotId}`}
-            className="flex items-center justify-between bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200"
-          >
-            <div>
+        {groups.map((g) => (
+          <div key={g.key} className="flex items-center justify-between bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200">
+            <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="text-sm font-bold text-slate-800">{item.roomName}</span>
+                <span className="text-sm font-bold text-slate-800">{g.roomName}</span>
+                {g.recurring && (
+                  <span className="text-[10px] font-bold text-indigo-500 bg-indigo-50 px-1.5 py-0.5 rounded-md shrink-0">
+                    정기 · {g.dates.length}주
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                {item.dateKey.slice(5).replace("-", "월 ")}일 · {item.slotLabel}
+                {g.recurring
+                  ? `${mdShort(g.dates[0].dateKey)} ~ ${mdShort(g.dates[g.dates.length - 1].dateKey)} · ${g.slotLabel}`
+                  : `${mdShort(g.dates[0].dateKey)} · ${g.slotLabel}`}
               </p>
             </div>
             <button
-              onClick={() => setPendingCancel(item)}
-              className="flex items-center gap-1 text-xs font-bold text-rose-500 bg-rose-50 px-3 py-2 rounded-xl active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+              onClick={() => (g.recurring ? setGroupSheet(g) : setPendingCancel(g.dates[0]))}
+              className="flex items-center gap-1 text-xs font-bold text-rose-500 bg-rose-50 px-3 py-2 rounded-xl active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 shrink-0"
             >
               <Trash2 size={13} /> 취소
             </button>
@@ -762,21 +1952,96 @@ function MyReservationsTab({ nickname, reservations, onCancel }) {
         ))}
       </div>
 
-      {/* 취소 확인창 */}
+      {/* 단일(비정기) 예약 취소 확인 */}
       <ConfirmSheet
         open={!!pendingCancel}
         title="이 예약을 취소할까요?"
-        desc={
-          pendingCancel
-            ? `${pendingCancel.roomName} · ${pendingCancel.dateKey.slice(5).replace("-", "월 ")}일 · ${pendingCancel.slotLabel}`
-            : ""
-        }
+        desc={pendingCancel ? `${pendingCancel.roomName} · ${mdShort(pendingCancel.dateKey)} · ${pendingCancel.slotLabel}` : ""}
         confirmLabel="예약 취소"
         onConfirm={() => {
           onCancel(pendingCancel.roomId, pendingCancel.dateKey, pendingCancel.slotId);
           setPendingCancel(null);
         }}
         onClose={() => setPendingCancel(null)}
+      />
+
+      {/* 정기예약 관리 시트: 전체 취소가 기본, 날짜별 개별 취소도 가능 */}
+      {groupSheet && (
+        <div
+          className="absolute inset-0 z-20 flex items-end justify-center bg-black/40"
+          onClick={() => setGroupSheet(null)}
+        >
+          <div
+            className="w-full bg-white rounded-t-3xl px-6 pt-6 pb-8 animate-[slideUp_.2s_ease]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-5" />
+            <h3 className="text-lg font-bold text-slate-800">정기예약 관리</h3>
+            <p className="text-sm text-slate-500 mt-1">{groupSheet.roomName} · {groupSheet.slotLabel}</p>
+
+            <div className="mt-4 flex flex-col gap-2 max-h-48 overflow-y-auto">
+              {groupSheet.dates.map((d) => (
+                <div
+                  key={`${d.dateKey}-${d.slotId}`}
+                  className="flex items-center justify-between bg-slate-50 rounded-xl px-3.5 py-2.5"
+                >
+                  <span className="text-sm font-semibold text-slate-700">{mdShort(d.dateKey)}</span>
+                  <button
+                    onClick={() => setPendingDateCancel(d)}
+                    className="text-xs font-bold text-rose-500 bg-rose-100 px-2.5 py-1.5 rounded-lg active:scale-95"
+                  >
+                    이 날짜만 취소
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <button
+              onClick={() => setPendingSeriesCancel(groupSheet)}
+              className="w-full mt-5 py-4 rounded-2xl bg-rose-600 text-white font-bold text-sm shadow-lg shadow-rose-200 active:scale-[0.98]"
+            >
+              정기예약 전체 취소 ({groupSheet.dates.length}일)
+            </button>
+            <button
+              onClick={() => setGroupSheet(null)}
+              className="w-full mt-2 py-2.5 rounded-xl text-sm font-bold text-slate-400"
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 그룹 내 특정 날짜만 취소 확인 */}
+      <ConfirmSheet
+        open={!!pendingDateCancel}
+        title="이 날짜만 취소할까요?"
+        desc={pendingDateCancel ? `${mdShort(pendingDateCancel.dateKey)} · ${pendingDateCancel.slotLabel}` : ""}
+        confirmLabel="이 날짜 취소"
+        onConfirm={() => {
+          onCancel(pendingDateCancel.roomId, pendingDateCancel.dateKey, pendingDateCancel.slotId);
+          setPendingDateCancel(null);
+          setGroupSheet(null);
+        }}
+        onClose={() => setPendingDateCancel(null)}
+      />
+
+      {/* 정기예약 전체 취소 확인 (기본 동작) */}
+      <ConfirmSheet
+        open={!!pendingSeriesCancel}
+        title="정기예약 전체를 취소할까요?"
+        desc={
+          pendingSeriesCancel
+            ? `${pendingSeriesCancel.roomName} · ${pendingSeriesCancel.slotLabel} · ${pendingSeriesCancel.dates.length}일치가 모두 취소돼요.`
+            : ""
+        }
+        confirmLabel="전체 취소"
+        onConfirm={() => {
+          onCancelSeries(pendingSeriesCancel.seriesId);
+          setPendingSeriesCancel(null);
+          setGroupSheet(null);
+        }}
+        onClose={() => setPendingSeriesCancel(null)}
       />
     </div>
   );
@@ -785,20 +2050,285 @@ function MyReservationsTab({ nickname, reservations, onCancel }) {
 // ============================================================
 // [탭 3] 알림 — 예약 리마인더/공지 (목업)
 // ============================================================
-function NotificationsTab() {
+function NotificationsTab({ nickname, reservations, calendarEvents, myProfile, onGoProfile }) {
+  const todayKey = toDateKey(new Date());
+  const maxEventKey = toDateKey(addDays(new Date(), 14)); // 앞으로 2주 안의 행사·시험만
+  const [detail, setDetail] = useState(null); // { kind: 'reservation'|'event', ...item }
+
+  // 내 예약 중 오늘부터 이후의 것들 (지난 예약은 제외)
+  const myUpcoming = useMemo(() => {
+    const out = [];
+    Object.entries(reservations || {}).forEach(([roomId, byDate]) => {
+      Object.entries(byDate || {}).forEach(([dateKey, bySlot]) => {
+        if (dateKey < todayKey) return;
+        const room = ROOMS.find((r) => r.id === roomId);
+        Object.entries(bySlot || {}).forEach(([slotId, res]) => {
+          if (res.owner !== nickname) return;
+          const slot = SLOTS.find((s) => s.id === slotId);
+          if (!slot) return;
+          out.push({
+            key: `${roomId}-${dateKey}-${slotId}`,
+            dateKey,
+            start: slot.start,
+            label: slot.label,
+            roomName: room?.name,
+            reason: res.reason || "etc",
+          });
+        });
+      });
+    });
+    return out
+      .sort((a, b) => (a.dateKey + String(a.start).padStart(2, "0")).localeCompare(b.dateKey + String(b.start).padStart(2, "0")))
+      .slice(0, 15);
+  }, [reservations, nickname, todayKey]);
+
+  // 앞으로 2주 안의 행사·시험
+  const upcomingEvents = useMemo(() => {
+    return Object.entries(calendarEvents || {})
+      .map(([id, ev]) => ({ id, ...ev }))
+      .filter((ev) => ev.date >= todayKey && ev.date <= maxEventKey)
+      .sort((a, b) => a.date.localeCompare(b.date));
+  }, [calendarEvents, todayKey, maxEventKey]);
+
+  const notifyOn = myProfile?.notifyReservation !== false;
+  const isEmpty = myUpcoming.length === 0 && upcomingEvents.length === 0;
+
+  if (isEmpty) {
+    return (
+      <EmptyState
+        icon={<Bell size={28} className="text-slate-300" />}
+        title="새 알림이 없어요"
+        desc="다가오는 내 예약과 동아리 행사·시험이 여기에 표시돼요."
+      />
+    );
+  }
+
   return (
-    <EmptyState
-      icon={<Bell size={28} className="text-slate-300" />}
-      title="새 알림이 없어요"
-      desc="예약 시작 10분 전 리마인더가 여기에 표시됩니다."
-    />
+    <div className="flex-1 overflow-y-auto px-4 py-4">
+      {!notifyOn && (
+        <button
+          onClick={onGoProfile}
+          className="w-full text-left bg-amber-50 ring-1 ring-amber-200 rounded-2xl px-4 py-3 mb-4"
+        >
+          <p className="text-xs font-bold text-amber-700">예약 리마인더 수신이 꺼져 있어요</p>
+          <p className="text-[11px] text-amber-600 mt-0.5">내 정보 → 알림 설정에서 켤 수 있어요</p>
+        </button>
+      )}
+
+      {myUpcoming.length > 0 && (
+        <div className="mb-5">
+          <p className="text-xs font-bold text-slate-500 px-1 mb-2">내 예약</p>
+          <div className="flex flex-col gap-2">
+            {myUpcoming.map((item) => {
+              const rs = reasonOf(item.reason);
+              const isToday = item.dateKey === todayKey;
+              return (
+                <button
+                  key={item.key}
+                  onClick={() => setDetail({ kind: "reservation", ...item })}
+                  className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 ring-1 text-left transition active:scale-[0.99] ${
+                    isToday ? "bg-indigo-50 ring-indigo-200" : "bg-white ring-slate-200"
+                  }`}
+                >
+                  <div
+                    className={`shrink-0 w-12 h-12 rounded-xl flex flex-col items-center justify-center ${
+                      isToday ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    <span className="text-[10px] font-bold opacity-80">{relativeDayLabel(item.dateKey)}</span>
+                    <span className="text-xs font-black">{item.start}시</span>
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-bold text-slate-800">{item.roomName} · {item.label}</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1">
+                      <span className={`w-1.5 h-1.5 rounded-full ${rs.dot}`} aria-hidden="true" />
+                      {rs.label}
+                    </p>
+                  </div>
+                  <ChevronRight size={16} className="text-slate-300 shrink-0" />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {upcomingEvents.length > 0 && (
+        <div>
+          <p className="text-xs font-bold text-slate-500 px-1 mb-2">다가오는 일정</p>
+          <div className="flex flex-col gap-2">
+            {upcomingEvents.map((ev) => {
+              const t = EVENT_TYPES[ev.type] || EVENT_TYPES.event;
+              return (
+                <button
+                  key={ev.id}
+                  onClick={() => setDetail({ kind: "event", ...ev })}
+                  className={`w-full flex items-center gap-3 rounded-2xl px-4 py-3 ring-1 text-left transition active:scale-[0.99] ${t.bg} ${t.ring}`}
+                >
+                  <span className={`w-2 h-8 rounded-full ${t.color} shrink-0`} />
+                  <div className="flex-1 min-w-0">
+                    <p className={`text-sm font-bold ${t.text}`}>{ev.title}</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {relativeDayLabel(ev.date)} · {t.label}
+                      {ev.grade && ` · ${ev.grade}`}
+                    </p>
+                  </div>
+                  <ChevronRight size={16} className="text-slate-300 shrink-0" />
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 알림 상세 팝업 */}
+      {detail && (
+        <div
+          className="absolute inset-0 z-20 flex items-end justify-center bg-black/40"
+          onClick={() => setDetail(null)}
+        >
+          <div
+            className="w-full bg-white rounded-t-3xl px-6 pt-6 pb-8 animate-[slideUp_.2s_ease]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-5" />
+
+            {detail.kind === "reservation" ? (
+              <>
+                <div className="flex items-center gap-3 mb-5">
+                  <div className="w-12 h-12 rounded-2xl bg-indigo-50 flex items-center justify-center shrink-0">
+                    <DoorOpen size={22} className="text-indigo-500" />
+                  </div>
+                  <div>
+                    <p className="text-base font-black text-slate-800">{detail.roomName}</p>
+                    <p className="text-xs text-slate-400">내 예약</p>
+                  </div>
+                </div>
+                <div className="flex flex-col gap-2 bg-slate-50 rounded-2xl p-4 text-sm">
+                  <Row label="날짜" value={`${relativeDayLabel(detail.dateKey)} (${detail.dateKey})`} />
+                  <Row label="시간" value={detail.label} />
+                  <Row
+                    label="사유"
+                    value={
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className={`w-2 h-2 rounded-full ${reasonOf(detail.reason).dot}`} aria-hidden="true" />
+                        {reasonOf(detail.reason).label}
+                      </span>
+                    }
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center gap-3 mb-5">
+                  <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${EVENT_TYPES[detail.type]?.bg}`}>
+                    <CalendarDays size={22} className={EVENT_TYPES[detail.type]?.text} />
+                  </div>
+                  <div>
+                    <p className="text-base font-black text-slate-800">{detail.title}</p>
+                    <p className="text-xs text-slate-400">{EVENT_TYPES[detail.type]?.label}</p>
+                  </div>
+                </div>
+                <div className="flex flex-col gap-2 bg-slate-50 rounded-2xl p-4 text-sm">
+                  <Row label="날짜" value={`${relativeDayLabel(detail.date)} (${detail.date})`} />
+                  <Row label="종류" value={EVENT_TYPES[detail.type]?.label} />
+                  {detail.grade && <Row label="대상 학년" value={detail.grade} />}
+                  {detail.createdBy && <Row label="등록자" value={detail.createdBy} />}
+                </div>
+              </>
+            )}
+
+            <button
+              onClick={() => setDetail(null)}
+              className="w-full mt-4 py-3 rounded-2xl bg-slate-100 text-slate-600 font-bold text-sm active:scale-[0.98]"
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
 // ============================================================
 // [탭 4] 내 정보 — 프로필 + 로그아웃
 // ============================================================
-function ProfileTab({ nickname, onLogout }) {
+function ProfileTab({ nickname, myProfile, onUpdateProfile, onLogout, onGoPasswordChange, onGoDeleteAccount }) {
+  const [openSection, setOpenSection] = useState(null); // null | 'profile' | 'notify'
+  const [username, setUsername] = useState(myProfile?.username || nickname || "");
+  const [grade, setGrade] = useState(myProfile?.grade || GRADES[0]);
+  const [instrument, setInstrument] = useState(myProfile?.instrument || INSTRUMENTS[0]);
+  const [confirmPw, setConfirmPw] = useState(""); // 아이디 변경 시에만 필요
+  const [saving, setSaving] = useState(false);
+  const [savedMsg, setSavedMsg] = useState("");
+  const [error, setError] = useState("");
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyError, setNotifyError] = useState("");
+
+  // myProfile이 나중에 로드되면(구독 지연) 폼 기본값을 한 번 맞춰줌
+  useEffect(() => {
+    if (myProfile && openSection !== "profile") {
+      setUsername(myProfile.username || nickname || "");
+      setGrade(myProfile.grade || GRADES[0]);
+      setInstrument(myProfile.instrument || INSTRUMENTS[0]);
+    }
+  }, [myProfile]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const toggleSection = (key) => {
+    setError("");
+    setOpenSection((cur) => (cur === key ? null : key));
+  };
+
+  const usernameChanged = username.trim() !== (myProfile?.username || nickname || "");
+
+  const handleSaveProfile = async () => {
+    setError("");
+    if (!isValidUsername(username)) {
+      setError("아이디는 영문/숫자 4~20자로 입력해주세요.");
+      return;
+    }
+    if (usernameChanged && !confirmPw) {
+      setError("아이디를 바꾸려면 현재 비밀번호를 입력해주세요.");
+      return;
+    }
+    setSaving(true);
+    try {
+      if (usernameChanged) {
+        await changeUsername(myProfile?.username || nickname, username.trim(), confirmPw);
+        setSaving(false);
+        // 아이디가 바뀌면 새 아이디로 다시 로그인해야 앱 전체 상태가 꼬이지 않음
+        alert("아이디가 변경됐어요. 새 아이디로 다시 로그인해주세요.");
+        await onLogout();
+        return;
+      }
+      await onUpdateProfile({ grade, instrument });
+      setSaving(false);
+      setConfirmPw("");
+      setSavedMsg("저장됐어요");
+      setTimeout(() => setSavedMsg(""), 1500);
+    } catch (e) {
+      setSaving(false);
+      setError(e.message || "저장에 실패했어요.");
+    }
+  };
+
+  const notifyOn = myProfile?.notifyReservation !== false; // 기본값 on
+
+  const handleToggleNotify = async () => {
+    setNotifyError("");
+    setNotifyBusy(true);
+    try {
+      await onUpdateProfile({ notifyReservation: !notifyOn });
+    } catch (e) {
+      setNotifyError("변경에 실패했어요. 다시 시도해주세요.");
+    }
+    setNotifyBusy(false);
+  };
+
+  const selectCls =
+    "flex-1 bg-white rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400";
+
   return (
     <div className="flex-1 overflow-y-auto px-4 py-6">
       <div className="flex flex-col items-center gap-3">
@@ -806,37 +2336,373 @@ function ProfileTab({ nickname, onLogout }) {
           🧑‍💻
         </div>
         <p className="text-lg font-bold text-slate-800">{nickname}</p>
+        {myProfile?.name && (
+          <p className="text-xs text-slate-400">
+            {myProfile.name} · {myProfile.grade} · {myProfile.instrument}
+          </p>
+        )}
       </div>
 
       <div className="mt-8 flex flex-col gap-2">
-        <ProfileRow icon={<User size={16} />} label="프로필 수정" />
-        <ProfileRow icon={<Bell size={16} />} label="알림 설정" />
+        {/* 프로필 수정 */}
+        <button
+          onClick={() => toggleSection("profile")}
+          className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 text-slate-700 active:scale-[0.99] transition"
+        >
+          <span className="text-slate-400"><User size={16} /></span>
+          <span className="text-sm font-semibold flex-1 text-left">프로필 수정</span>
+          <ChevronRight
+            size={16}
+            className={`text-slate-300 transition-transform ${openSection === "profile" ? "rotate-90" : ""}`}
+          />
+        </button>
+
+        {openSection === "profile" && (
+          <div className="bg-white rounded-2xl p-4 ring-1 ring-slate-200 flex flex-col gap-2.5 -mt-1">
+            {/* 이름은 고정 표시 (수정 불가) */}
+            <div className="flex items-center justify-between bg-slate-50 rounded-xl px-3 py-2.5">
+              <span className="text-xs text-slate-400">이름</span>
+              <span className="text-sm font-semibold text-slate-600">{myProfile?.name || "-"}</span>
+            </div>
+
+            {/* 아이디 */}
+            <div>
+              <label className="text-[11px] font-bold text-slate-400 px-1">아이디</label>
+              <input
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="아이디"
+                maxLength={20}
+                autoCapitalize="none"
+                className="w-full mt-1 bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+              />
+            </div>
+
+            <div className="flex gap-2">
+              <select value={grade} onChange={(e) => setGrade(e.target.value)} className={selectCls}>
+                {GRADES.map((g) => (
+                  <option key={g} value={g}>{g}</option>
+                ))}
+              </select>
+              <select value={instrument} onChange={(e) => setInstrument(e.target.value)} className={selectCls}>
+                {INSTRUMENTS.map((i) => (
+                  <option key={i} value={i}>{i}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* 아이디를 바꾸는 경우에만 현재 비밀번호 확인 필요 */}
+            {usernameChanged && (
+              <input
+                value={confirmPw}
+                onChange={(e) => setConfirmPw(e.target.value)}
+                placeholder="현재 비밀번호 (아이디 변경 확인용)"
+                type="password"
+                className="w-full bg-amber-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-amber-200 outline-none focus:ring-2 focus:ring-amber-400"
+              />
+            )}
+
+            {error && <p className="text-xs text-rose-500 px-1">{error}</p>}
+
+            <div className="flex items-center gap-2 mt-1">
+              <button
+                onClick={handleSaveProfile}
+                disabled={saving}
+                className={`flex-1 py-2.5 rounded-xl text-sm font-bold transition ${
+                  saving ? "bg-slate-200 text-slate-400" : "bg-indigo-600 text-white active:scale-[0.98]"
+                }`}
+              >
+                {saving ? <Loader2 size={16} className="animate-spin mx-auto" /> : "저장"}
+              </button>
+              {savedMsg && <span className="text-xs font-bold text-emerald-600">{savedMsg}</span>}
+            </div>
+            <p className="text-[11px] text-slate-400">
+              이름은 관리자만 바꿀 수 있어요. 아이디를 바꾸면 새 아이디로 다시 로그인해야 해요.
+            </p>
+          </div>
+        )}
+
+        {/* 비밀번호 변경 (별도 화면) */}
+        <button
+          onClick={onGoPasswordChange}
+          className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 text-slate-700 active:scale-[0.99] transition"
+        >
+          <span className="text-slate-400"><Lock size={16} /></span>
+          <span className="text-sm font-semibold flex-1 text-left">비밀번호 변경</span>
+          <ChevronRight size={16} className="text-slate-300" />
+        </button>
+
+        {/* 알림 설정 */}
+        <button
+          onClick={() => toggleSection("notify")}
+          className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 text-slate-700 active:scale-[0.99] transition"
+        >
+          <span className="text-slate-400"><Bell size={16} /></span>
+          <span className="text-sm font-semibold flex-1 text-left">알림 설정</span>
+          <ChevronRight
+            size={16}
+            className={`text-slate-300 transition-transform ${openSection === "notify" ? "rotate-90" : ""}`}
+          />
+        </button>
+
+        {openSection === "notify" && (
+          <div className="bg-white rounded-2xl p-4 ring-1 ring-slate-200 flex flex-col gap-3 -mt-1">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="text-sm font-bold text-slate-700">예약 리마인더</p>
+                <p className="text-xs text-slate-400 mt-0.5">예약 시작 전 알림을 받을지 설정해요</p>
+              </div>
+              <button
+                onClick={handleToggleNotify}
+                disabled={notifyBusy}
+                aria-pressed={notifyOn}
+                aria-label="예약 리마인더 알림 켜기/끄기"
+                className={`w-12 h-7 rounded-full relative transition shrink-0 ${
+                  notifyOn ? "bg-indigo-600" : "bg-slate-300"
+                } ${notifyBusy ? "opacity-60" : ""}`}
+              >
+                <span
+                  className={`absolute top-0.5 left-0.5 w-6 h-6 rounded-full bg-white shadow transition-transform ${
+                    notifyOn ? "translate-x-5" : "translate-x-0"
+                  }`}
+                />
+              </button>
+            </div>
+            {notifyError && <p className="text-xs text-rose-500">{notifyError}</p>}
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              여기서 설정한 수신 여부는 저장되지만, 실제 푸시 알림 발송 기능은 아직 준비 중이에요.
+            </p>
+          </div>
+        )}
+
         <button
           onClick={onLogout}
-          className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 text-rose-500 active:scale-[0.99] transition"
+          className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 text-rose-500 active:scale-[0.99] transition mt-2"
         >
           <LogOut size={16} />
           <span className="text-sm font-semibold">로그아웃</span>
+        </button>
+
+        <button
+          onClick={onGoDeleteAccount}
+          className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-rose-100 text-rose-400 active:scale-[0.99] transition"
+        >
+          <Trash2 size={16} />
+          <span className="text-sm font-semibold flex-1 text-left">계정 삭제</span>
+          <ChevronRight size={16} className="text-rose-200" />
         </button>
       </div>
     </div>
   );
 }
 
-function ProfileRow({ icon, label }) {
+// ============================================================
+// 비밀번호 변경 (별도 페이지): 기존 비밀번호 + 새 비밀번호 + 확인
+// ============================================================
+function PasswordChangeScreen({ onDone }) {
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [showPw, setShowPw] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState(false);
+
+  const canSubmit = currentPw && newPw && confirmPw && !submitting;
+
+  const handleSubmit = async () => {
+    setError("");
+    if (!isValidPassword(newPw)) {
+      setError("새 비밀번호는 6~30자로 입력해주세요.");
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setError("새 비밀번호가 서로 달라요.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await changePassword(currentPw, newPw);
+      setSubmitting(false);
+      setDone(true);
+      setTimeout(() => onDone(), 1200);
+    } catch (e) {
+      setSubmitting(false);
+      setError(e.message || "비밀번호 변경에 실패했어요.");
+    }
+  };
+
+  const fieldWrap =
+    "flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 focus-within:ring-2 focus-within:ring-indigo-400 transition";
+  const inputCls = "flex-1 bg-transparent outline-none text-slate-800 placeholder-slate-400 text-sm";
+
+  if (done) {
+    return (
+      <EmptyState
+        icon={<Check size={28} className="text-emerald-500" />}
+        title="비밀번호가 변경됐어요"
+        desc="내 정보로 돌아갑니다."
+      />
+    );
+  }
+
   return (
-    <button className="flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 text-slate-700 active:scale-[0.99] transition">
-      <span className="text-slate-400">{icon}</span>
-      <span className="text-sm font-semibold">{label}</span>
-      <ChevronRight size={16} className="ml-auto text-slate-300" />
-    </button>
+    <div className="flex-1 overflow-y-auto px-5 py-6">
+      <p className="text-sm text-slate-500 mb-5">
+        현재 비밀번호를 확인한 뒤 새 비밀번호로 바꿔드려요.
+      </p>
+
+      <div className="flex flex-col gap-3">
+        <div className={fieldWrap}>
+          <Lock size={18} className="text-slate-400 shrink-0" />
+          <input
+            value={currentPw}
+            onChange={(e) => setCurrentPw(e.target.value)}
+            placeholder="현재 비밀번호"
+            type={showPw ? "text" : "password"}
+            className={inputCls}
+          />
+        </div>
+        <div className="h-px bg-slate-100 my-1" />
+        <div className={fieldWrap}>
+          <Lock size={18} className="text-slate-400 shrink-0" />
+          <input
+            value={newPw}
+            onChange={(e) => setNewPw(e.target.value)}
+            placeholder="새 비밀번호 (6~30자)"
+            type={showPw ? "text" : "password"}
+            className={inputCls}
+          />
+          <button
+            type="button"
+            onClick={() => setShowPw((v) => !v)}
+            aria-label={showPw ? "비밀번호 숨기기" : "비밀번호 보기"}
+            className="text-slate-400 shrink-0"
+          >
+            {showPw ? <EyeOff size={17} /> : <Eye size={17} />}
+          </button>
+        </div>
+        <div className={fieldWrap}>
+          <Lock size={18} className="text-slate-400 shrink-0" />
+          <input
+            value={confirmPw}
+            onChange={(e) => setConfirmPw(e.target.value)}
+            placeholder="새 비밀번호 확인"
+            type={showPw ? "text" : "password"}
+            className={inputCls}
+          />
+        </div>
+
+        {error && <p className="text-xs text-rose-500 px-1">{error}</p>}
+
+        <button
+          onClick={handleSubmit}
+          disabled={!canSubmit}
+          className={`mt-2 flex items-center justify-center gap-2 rounded-2xl py-4 font-bold text-sm transition ${
+            canSubmit
+              ? "bg-indigo-600 text-white shadow-lg shadow-indigo-200 active:scale-[0.98]"
+              : "bg-slate-200 text-slate-400"
+          }`}
+        >
+          {submitting ? <Loader2 size={18} className="animate-spin" /> : "비밀번호 변경"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// 계정 삭제 (별도 페이지): 비밀번호 확인 → 최종 경고 → 완전 삭제
+// ============================================================
+function AccountDeleteScreen({ onDelete }) {
+  const [password, setPassword] = useState("");
+  const [showPw, setShowPw] = useState(false);
+  const [confirmSheetOpen, setConfirmSheetOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  const canSubmit = password && !submitting;
+
+  const handleDelete = async () => {
+    setSubmitting(true);
+    setError("");
+    try {
+      await onDelete(password);
+      // deleteUser() 시점에 인증 상태가 즉시 로그아웃으로 바뀌어 화면이 자동으로 로그인 화면으로 전환됨.
+      // alert는 동기적으로 멈추는 창이라, 화면 전환과 상관없이 이 메시지는 확실히 보임.
+      alert("계정이 완전히 삭제됐어요. 로그인 화면으로 돌아갑니다.");
+    } catch (e) {
+      setSubmitting(false);
+      setConfirmSheetOpen(false);
+      setError(e.message || "계정 삭제에 실패했어요.");
+    }
+  };
+
+  const fieldWrap =
+    "flex items-center gap-3 bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 focus-within:ring-2 focus-within:ring-rose-300 transition";
+  const inputCls = "flex-1 bg-transparent outline-none text-slate-800 placeholder-slate-400 text-sm";
+
+  return (
+    <div className="flex-1 overflow-y-auto px-5 py-6">
+      <div className="bg-rose-50 ring-1 ring-rose-200 rounded-2xl px-4 py-3 mb-5">
+        <p className="text-xs font-bold text-rose-700">계정을 삭제하면 되돌릴 수 없어요</p>
+        <p className="text-[11px] text-rose-600 mt-1 leading-relaxed">
+          내 프로필과 예약 내역이 모두 삭제되고, 이 아이디로는 다시 로그인할 수 없어요.
+          다시 이용하려면 새로 회원가입해야 해요.
+        </p>
+      </div>
+
+      <p className="text-sm text-slate-500 mb-4">본인 확인을 위해 비밀번호를 입력해주세요.</p>
+
+      <div className="flex flex-col gap-3">
+        <div className={fieldWrap}>
+          <Lock size={18} className="text-slate-400 shrink-0" />
+          <input
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="비밀번호"
+            type={showPw ? "text" : "password"}
+            className={inputCls}
+          />
+          <button
+            type="button"
+            onClick={() => setShowPw((v) => !v)}
+            aria-label={showPw ? "비밀번호 숨기기" : "비밀번호 보기"}
+            className="text-slate-400 shrink-0"
+          >
+            {showPw ? <EyeOff size={17} /> : <Eye size={17} />}
+          </button>
+        </div>
+
+        {error && <p className="text-xs text-rose-500 px-1">{error}</p>}
+
+        <button
+          onClick={() => canSubmit && setConfirmSheetOpen(true)}
+          disabled={!canSubmit}
+          className={`mt-2 flex items-center justify-center gap-2 rounded-2xl py-4 font-bold text-sm transition ${
+            canSubmit ? "bg-rose-600 text-white shadow-lg shadow-rose-200 active:scale-[0.98]" : "bg-slate-200 text-slate-400"
+          }`}
+        >
+          계정 삭제
+        </button>
+      </div>
+
+      <ConfirmSheet
+        open={confirmSheetOpen}
+        title="정말 계정을 삭제할까요?"
+        desc="내 예약 내역까지 모두 사라지고, 다시 되돌릴 수 없어요."
+        confirmLabel={submitting ? "삭제 중..." : "완전히 삭제"}
+        onConfirm={handleDelete}
+        onClose={() => setConfirmSheetOpen(false)}
+      />
+    </div>
   );
 }
 
 // ---------- 공통: 빈 상태 ----------
 function EmptyState({ icon, title, desc }) {
   return (
-    <div className="flex-1 flex flex-col items-center justify-center px-10 text-center gap-3">
+    <div className="h-full flex flex-col items-center justify-center px-10 text-center gap-3">
       <div className="w-16 h-16 rounded-3xl bg-slate-100 flex items-center justify-center">{icon}</div>
       <p className="text-sm font-bold text-slate-700">{title}</p>
       <p className="text-xs text-slate-400 leading-relaxed">{desc}</p>
@@ -847,28 +2713,36 @@ function EmptyState({ icon, title, desc }) {
 // ============================================================
 // 로그인 후 첫 화면: 메뉴 (예약하기 / 예약 확인하기)
 // ============================================================
-function MenuScreen({ nickname, onReserve, onCheck, onCalendar, onNoti, onProfile }) {
+function MenuScreen({ nickname, isAdmin, isDormant, onReserve, onCheck, onCalendar, onNoti, onProfile, onAdmin }) {
   return (
+    <>
+    <PwaInstallGuideBanner />
     <div className="flex-1 overflow-y-auto px-5 py-6">
       <div className="mb-7">
         <p className="text-sm text-slate-500">반가워요</p>
         <h2 className="text-2xl font-black text-slate-800 mt-0.5">{nickname}님 👋</h2>
-        <p className="text-sm text-slate-500 mt-2">무엇을 하시겠어요?</p>
+        <p className="text-sm text-slate-500 mt-2">
+          {isDormant ? "휴면 계정이에요. 예약은 관리자 문의 후 이용할 수 있어요." : "무엇을 하시겠어요?"}
+        </p>
       </div>
 
       <div className="flex flex-col gap-3">
-        {/* 예약하기 */}
+        {/* 예약하기 (휴면이면 흐리게) */}
         <button
           onClick={onReserve}
-          className="flex items-center gap-4 rounded-3xl p-5 text-left text-white shadow-lg shadow-indigo-200 active:scale-[0.99] transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
+          className={`flex items-center gap-4 rounded-3xl p-5 text-left text-white transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 ${
+            isDormant ? "opacity-50" : "shadow-lg shadow-indigo-200 active:scale-[0.99]"
+          }`}
           style={{ background: "linear-gradient(135deg, #6366f1, #7c3aed)" }}
         >
           <div className="w-14 h-14 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
-            <DoorOpen size={28} />
+            {isDormant ? <Lock size={26} /> : <DoorOpen size={28} />}
           </div>
           <div>
             <p className="text-lg font-black">예약하기</p>
-            <p className="text-sm text-indigo-100 mt-0.5">요일을 고르고 빈 시간을 잡아요</p>
+            <p className="text-sm text-indigo-100 mt-0.5">
+              {isDormant ? "휴면 계정은 예약할 수 없어요" : "요일을 고르고 빈 시간을 잡아요"}
+            </p>
           </div>
         </button>
 
@@ -899,6 +2773,22 @@ function MenuScreen({ nickname, onReserve, onCheck, onCalendar, onNoti, onProfil
             <p className="text-sm text-slate-500 mt-0.5">행사·시험·예약을 한눈에 봐요</p>
           </div>
         </button>
+
+        {/* 관리자 페이지 (관리자만 노출) */}
+        {isAdmin && (
+          <button
+            onClick={onAdmin}
+            className="flex items-center gap-4 rounded-3xl p-5 text-left bg-slate-800 text-white active:scale-[0.99] transition focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 focus-visible:ring-offset-2"
+          >
+            <div className="w-14 h-14 rounded-2xl bg-white/10 flex items-center justify-center shrink-0">
+              <ShieldCheck size={26} />
+            </div>
+            <div>
+              <p className="text-lg font-black">관리자 페이지</p>
+              <p className="text-sm text-slate-300 mt-0.5">회원·예약·관리자를 관리해요</p>
+            </div>
+          </button>
+        )}
       </div>
 
       {/* 보조 메뉴 */}
@@ -919,13 +2809,16 @@ function MenuScreen({ nickname, onReserve, onCheck, onCalendar, onNoti, onProfil
         </button>
       </div>
     </div>
+
+    <HelpChatWidget nickname={nickname} />
+    </>
   );
 }
 
 // ============================================================
 // 예약하기 1단계: 요일 선택 캘린더 (그 주의 월~일)
 // ============================================================
-function WeekDayPicker({ nickname, reservations, onPickDay }) {
+function WeekDayPicker({ nickname, isAdmin, reservations, closures, bookingOpenConfig, onPickDay }) {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 60000);
@@ -937,7 +2830,7 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
     d.setHours(0, 0, 0, 0);
     return d;
   }, []);
-  const maxDate = useMemo(() => addDays(todayStart, 35), [todayStart]);
+  const maxDate = useMemo(() => addDays(todayStart, isAdmin ? 180 : 35), [todayStart, isAdmin]);
 
   // 보고 있는 주의 시작(월요일)
   const [weekStart, setWeekStart] = useState(() => getWeekStart(new Date()));
@@ -951,14 +2844,15 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
   const canPrevWeek = toDateKey(weekStart) > toDateKey(getWeekStart(todayStart));
   const canNextWeek = toDateKey(weekStart) < toDateKey(getWeekStart(maxDate));
 
-  const weekOpen = isBookingOpen(weekStart, now);
-  const openTime = getBookingOpenTime(weekStart);
+  const weekOpen = isBookingOpen(weekStart, now, bookingOpenConfig);
+  const openTime = getBookingOpenTime(weekStart, bookingOpenConfig);
   const countdown = formatCountdown(openTime, now);
 
   // 하루의 상태: past(이미 지남) / today / open(예약 가능) / locked(오픈 전)
+  // 관리자는 오픈 전 기간도 open으로 취급 — 미리 예약할 수 있게
   const dayState = (d) => {
     if (toDateKey(d) < toDateKey(todayStart)) return "past";
-    if (!isBookingOpen(d, now)) return "locked";
+    if (!isBookingOpen(d, now, bookingOpenConfig)) return isAdmin ? "open" : "locked";
     if (toDateKey(d) === toDateKey(todayStart)) return "today";
     return "open";
   };
@@ -978,6 +2872,8 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
           roomShort: room.short,
           start: slot.start,
           owner: res.owner,
+          reason: res.reason || "etc",
+          recurring: !!res.recurring,
           mine: res.owner === nickname,
         });
       });
@@ -1022,13 +2918,23 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
             <Check size={18} className="text-emerald-600 shrink-0" />
             <p className="text-sm font-bold text-emerald-800">이 주는 예약이 열려 있어요</p>
           </div>
+        ) : isAdmin ? (
+          <div className="flex items-start gap-2.5 rounded-2xl px-4 py-3 bg-indigo-50 ring-1 ring-indigo-200" role="status">
+            <ShieldCheck size={18} className="text-indigo-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="text-sm font-bold text-indigo-800">관리자 권한으로 이 주도 미리 예약할 수 있어요</p>
+              <p className="text-xs text-indigo-700 mt-0.5">
+                일반 회원은 {formatOpenMoment(openTime)}부터 예약할 수 있어요
+              </p>
+            </div>
+          </div>
         ) : (
           <div className="flex items-start gap-2.5 rounded-2xl px-4 py-3 bg-amber-50 ring-1 ring-amber-200" role="status">
             <Lock size={18} className="text-amber-600 shrink-0 mt-0.5" />
             <div>
               <p className="text-sm font-bold text-amber-800">아직 예약 전이에요</p>
               <p className="text-xs text-amber-700 mt-0.5">
-                {mdLabel(openTime)} (일) 오전 11시 오픈
+                {formatOpenMoment(openTime)} 오픈
                 {countdown && <span className="font-bold"> · {countdown}</span>}
               </p>
             </div>
@@ -1044,6 +2950,9 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
             const tappable = state !== "past"; // 지난 날만 막고, 오픈 전 주도 들어가서 볼 수 있게
             const dayRes = dayReservations(d);
             const isWeekend = d.getDay() === 0 || d.getDay() === 6;
+            const dKey = toDateKey(d);
+            const fullyClosed = isDayFullyClosed(closures, dKey);
+            const partlyClosed = !fullyClosed && isDayPartlyClosed(closures, dKey);
 
             // 왼쪽 날짜 배지 색
             const badgeStyle = {
@@ -1064,9 +2973,11 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
                 disabled={!tappable}
                 aria-label={`${mdLabel(d)} ${WEEKDAYS[d.getDay()]}요일, ${
                   { today: "오늘", open: "예약 가능", locked: "오픈 예정", past: "지난 날" }[state]
-                }, 예약 ${dayRes.length}건`}
+                }${fullyClosed ? ", 전체 휴관" : partlyClosed ? ", 일부 휴관" : ""}, 예약 ${dayRes.length}건`}
                 className={`w-full flex items-center gap-3 rounded-2xl p-2.5 text-left ring-1 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 enabled:active:scale-[0.99] ${
-                  state === "today"
+                  fullyClosed
+                    ? "bg-rose-50/50 ring-rose-200"
+                    : state === "today"
                     ? "bg-white ring-indigo-300"
                     : state === "locked"
                     ? "bg-amber-50/40 ring-amber-200"
@@ -1095,28 +3006,42 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
 
                 {/* 예약 내역 미리보기 */}
                 <div className="flex-1 min-w-0">
-                  {state === "locked" && dayRes.length === 0 ? (
+                  {fullyClosed ? (
+                    <span className="inline-flex items-center gap-1 text-xs font-bold text-rose-600">
+                      <Construction size={12} /> 전체 휴관
+                    </span>
+                  ) : state === "locked" && dayRes.length === 0 ? (
                     <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600">
                       <Lock size={12} /> 오픈 예정
                     </span>
                   ) : dayRes.length === 0 ? (
-                    <span className="text-xs text-slate-400">예약 없음 · 비어 있어요</span>
+                    <span className="text-xs text-slate-400">
+                      예약 없음 · 비어 있어요
+                      {partlyClosed && <span className="text-rose-500 font-bold"> · 일부 방 휴관</span>}
+                    </span>
                   ) : (
                     <div className="flex flex-wrap gap-1">
-                      {shown.map((r) => (
-                        <span
-                          key={r.key}
-                          className={`inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-semibold ${
-                            r.mine
-                              ? "bg-indigo-100 text-indigo-700"
-                              : "bg-slate-100 text-slate-600"
-                          }`}
-                        >
-                          <span className="font-black opacity-70">{r.roomShort}</span>
-                          {r.start}시
-                          <span className="opacity-80">· {r.owner}</span>
+                      {partlyClosed && (
+                        <span className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-bold text-rose-600 bg-rose-50">
+                          <Construction size={10} /> 일부 휴관
                         </span>
-                      ))}
+                      )}
+                      {shown.map((r) => {
+                        const rs = reasonOf(r.reason);
+                        return (
+                          <span
+                            key={r.key}
+                            className={`inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-semibold ${rs.chipBg} ${rs.chipText} ${
+                              r.mine ? "ring-1 ring-indigo-400" : ""
+                            }`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full ${rs.dot}`} aria-hidden="true" />
+                            <span className="font-black opacity-70">{r.roomShort}</span>
+                            {r.start}시
+                            <span className="opacity-80">· {shortenId(r.owner)}{r.recurring ? "(정기)" : ""}</span>
+                          </span>
+                        );
+                      })}
                       {extra > 0 && (
                         <span className="inline-flex items-center rounded-lg px-1.5 py-1 text-[11px] font-bold text-slate-400 bg-slate-50">
                           +{extra}
@@ -1133,9 +3058,19 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
           })}
         </div>
 
-        <p className="text-[11px] text-slate-400 mt-4 px-1 leading-relaxed">
-          요일을 누르면 그날의 시간표로 들어가요. 옆 칸은 이미 잡힌 예약(방·시간·이름)이고,
-          칩 앞의 관·파는 각각 관현악단·파르벤이에요. 예약은 매주 일요일 오전 11시에 다음 한 주가 함께 열려요.
+        {/* 예약 사유 색상 범례 */}
+        <div className="flex flex-wrap gap-x-3 gap-y-1 mt-4 px-1">
+          {REASONS.map((r) => (
+            <div key={r.id} className="flex items-center gap-1.5">
+              <span className={`w-2 h-2 rounded-full ${r.dot}`} aria-hidden="true" />
+              <span className="text-[11px] font-semibold text-slate-500">{r.label}</span>
+            </div>
+          ))}
+        </div>
+
+        <p className="text-[11px] text-slate-400 mt-2 px-1 leading-relaxed">
+          요일을 누르면 그날의 시간표로 들어가요. 옆 칸은 이미 잡힌 예약(방·시간·이름)이고 사유별로 색이 달라요.
+          칩 앞의 관·파는 각각 관현악단·파르벤이에요. 예약은 {formatOpenRuleLabel(bookingOpenConfig)}에 다음 한 주가 함께 열려요.
         </p>
       </div>
     </div>
@@ -1148,7 +3083,7 @@ function WeekDayPicker({ nickname, reservations, onPickDay }) {
 const EVENT_TYPES = {
   event: { label: "행사", color: "bg-violet-500", text: "text-violet-700", bg: "bg-violet-50", ring: "ring-violet-200" },
   exam:  { label: "시험", color: "bg-amber-500",  text: "text-amber-700",  bg: "bg-amber-50",  ring: "ring-amber-200" },
-  reservation: { label: "예약", color: "bg-indigo-500", text: "text-indigo-700", bg: "bg-indigo-50", ring: "ring-indigo-200" },
+  reservation: { label: "예약", color: "bg-emerald-500", text: "text-emerald-700", bg: "bg-emerald-50", ring: "ring-emerald-200" },
 };
 
 function CalendarView({ nickname, reservations, calendarEvents, onSaveEvent, onDeleteEvent }) {
@@ -1289,7 +3224,7 @@ function CalendarView({ nickname, reservations, calendarEvents, onSaveEvent, onD
                 <div className="flex gap-0.5 mt-0.5">
                   {hasEvent && <span className="w-1.5 h-1.5 rounded-full bg-violet-500" />}
                   {hasExam && <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />}
-                  {hasRes && <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" />}
+                  {hasRes && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />}
                 </div>
               </button>
             );
@@ -1438,12 +3373,16 @@ function EventEditForm({ item, onChange, onSave, onDelete, onCancel, isNew }) {
           <option value="exam">시험</option>
         </select>
         {item.type === "exam" && (
-          <input
-            value={item.grade || ""}
+          <select
+            value={item.grade || "전체"}
             onChange={(e) => onChange({ ...item, grade: e.target.value })}
-            placeholder="학년 (예: 1학년)"
             className="flex-1 bg-white rounded-lg px-2 py-2 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
-          />
+          >
+            <option value="전체">전체</option>
+            {GRADES.map((g) => (
+              <option key={g} value={g}>{g}</option>
+            ))}
+          </select>
         )}
       </div>
       <div className="flex gap-2">
@@ -1464,6 +3403,1362 @@ function EventEditForm({ item, onChange, onSave, onDelete, onCancel, isNew }) {
 }
 
 // ============================================================
+// 관리자 페이지: 회원 명단 / 전체 예약 관리 / 관리자 관리
+// ============================================================
+function AdminPage({ nickname, users, admins, reservations, resetRequests, closures, supportMessages, bugReports, onCancelReservation, onCancelSeriesReservation, onGrantAdmin, onRevokeAdmin, onDeleteMember, onToggleDormant, onBulkPromote, onBulkSetInstrument, onUpdateMemberFields, onClearResetRequest, onClearSupportMessage, onReplySupportMessage, onClearBugReport, onReplyBugReport, onAddClosure, onDeleteClosure, bookingOpenConfig, onUpdateBookingOpenConfig }) {
+  const [subTab, setSubTab] = useState("members"); // members | reservations | admins | resets | closures | schedule | stats | support | bugs
+
+  const requestCount = Object.keys(resetRequests || {}).length;
+  const supportCount = Object.keys(supportMessages || {}).length;
+  const bugCount = Object.keys(bugReports || {}).length;
+
+  const SUB_TABS = [
+    { id: "members", label: "회원 명단" },
+    { id: "reservations", label: "예약 관리" },
+    { id: "admins", label: "관리자" },
+    { id: "resets", label: `재설정${requestCount > 0 ? ` (${requestCount})` : ""}` },
+    { id: "closures", label: "휴관 관리" },
+    { id: "schedule", label: "예약 설정" },
+    { id: "stats", label: "이용 통계" },
+    { id: "support", label: `문의함${supportCount > 0 ? ` (${supportCount})` : ""}` },
+    { id: "bugs", label: `버그 제보${bugCount > 0 ? ` (${bugCount})` : ""}` },
+  ];
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* 서브 탭 */}
+      <div className="px-4 pt-4 pb-2 shrink-0">
+        <div className="grid grid-cols-3 gap-1 bg-slate-100 rounded-2xl p-1">
+          {SUB_TABS.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setSubTab(t.id)}
+              className={`py-2.5 rounded-xl text-[11px] font-bold transition ${
+                subTab === t.id ? "bg-white text-slate-800 shadow-sm" : "text-slate-500"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {subTab === "members" && (
+        <AdminMembers
+          nickname={nickname}
+          users={users}
+          onDelete={onDeleteMember}
+          onToggleDormant={onToggleDormant}
+          onBulkPromote={onBulkPromote}
+          onBulkSetInstrument={onBulkSetInstrument}
+          onUpdateMemberFields={onUpdateMemberFields}
+        />
+      )}
+      {subTab === "reservations" && (
+        <AdminReservations
+          users={users}
+          reservations={reservations}
+          onCancel={onCancelReservation}
+          onCancelSeries={onCancelSeriesReservation}
+        />
+      )}
+      {subTab === "admins" && (
+        <AdminAdmins
+          nickname={nickname}
+          users={users}
+          admins={admins}
+          onGrant={onGrantAdmin}
+          onRevoke={onRevokeAdmin}
+        />
+      )}
+      {subTab === "resets" && (
+        <AdminResetRequests
+          requests={resetRequests}
+          users={users}
+          onClear={onClearResetRequest}
+        />
+      )}
+      {subTab === "closures" && (
+        <AdminClosures closures={closures} onAdd={onAddClosure} onDelete={onDeleteClosure} />
+      )}
+      {subTab === "schedule" && (
+        <AdminBookingSchedule config={bookingOpenConfig} onSave={onUpdateBookingOpenConfig} />
+      )}
+      {subTab === "stats" && <AdminStats reservations={reservations} users={users} />}
+      {subTab === "support" && (
+        <AdminSupportMessages messages={supportMessages} onClear={onClearSupportMessage} onReply={onReplySupportMessage} />
+      )}
+      {subTab === "bugs" && (
+        <AdminSupportMessages
+          messages={bugReports}
+          onClear={onClearBugReport}
+          onReply={onReplyBugReport}
+          emptyIcon={<Construction size={28} className="text-slate-300" />}
+          emptyTitle="접수된 버그 제보가 없어요"
+          emptyDesc="회원이 도움말 위젯에서 버그를 제보하면 여기에 나타나요."
+        />
+      )}
+    </div>
+  );
+}
+
+// 비밀번호 재설정 요청 목록 (본인확인은 이미 통과한 상태 — 관리자가 실제 비밀번호를 바꿔준 뒤 처리 완료로 지움)
+function AdminResetRequests({ requests, users, onClear }) {
+  const list = useMemo(() => {
+    return Object.entries(requests || {})
+      .map(([username, r]) => ({ username, ...r, profile: users?.[r.uid] }))
+      .sort((a, b) => (b.requestedAt || 0) - (a.requestedAt || 0));
+  }, [requests, users]);
+
+  if (list.length === 0) {
+    return (
+      <div className="flex-1 overflow-y-auto px-4 py-3">
+        <EmptyState
+          icon={<Lock size={28} className="text-slate-300" />}
+          title="재설정 요청이 없어요"
+          desc="회원이 비밀번호 찾기에서 본인확인을 마치면 여기에 나타나요."
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-3">
+      <p className="text-[11px] text-slate-400 px-1 mb-2 leading-relaxed">
+        본인확인은 이미 통과했어요. 새 비밀번호를 지정해준 뒤 "처리 완료"를 눌러주세요.
+      </p>
+      <div className="flex flex-col gap-2">
+        {list.map((r) => (
+          <div key={r.username} className="flex items-center justify-between bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200">
+            <div>
+              <p className="text-sm font-bold text-slate-800">
+                {r.username} {r.profile?.name && <span className="text-slate-400 font-semibold">· {r.profile.name}</span>}
+              </p>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {r.requestedAt ? new Date(r.requestedAt).toLocaleString() : ""}
+              </p>
+            </div>
+            <button
+              onClick={() => onClear(r.username)}
+              className="text-xs font-bold text-emerald-600 bg-emerald-50 px-3 py-2 rounded-xl active:scale-95"
+            >
+              처리 완료
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// 도움말 위젯을 통해 접수된 문의 목록
+function AdminSupportMessages({
+  messages,
+  onClear,
+  onReply,
+  emptyIcon = <MessageCircle size={28} className="text-slate-300" />,
+  emptyTitle = "접수된 문의가 없어요",
+  emptyDesc = "회원이 도움말 위젯에서 메시지를 보내면 여기에 나타나요.",
+}) {
+  const [drafts, setDrafts] = useState({}); // id -> 입력 중인 답변 텍스트
+  const [sendingId, setSendingId] = useState(null);
+
+  const list = useMemo(() => {
+    return Object.entries(messages || {})
+      .map(([id, m]) => ({ id, ...m }))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  }, [messages]);
+
+  if (list.length === 0) {
+    return <EmptyState icon={emptyIcon} title={emptyTitle} desc={emptyDesc} />;
+  }
+
+  const handleReply = async (id) => {
+    const text = (drafts[id] || "").trim();
+    if (!text) return;
+    setSendingId(id);
+    await onReply(id, text);
+    setSendingId(null);
+    setDrafts((d) => ({ ...d, [id]: "" }));
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-3">
+      <div className="flex flex-col gap-2">
+        {list.map((m) => (
+          <div key={m.id} className="bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200">
+            <div className="flex items-center justify-between mb-1.5">
+              <p className="text-sm font-bold text-slate-800">{m.from || "익명"}</p>
+              <p className="text-[11px] text-slate-400">
+                {m.createdAt ? new Date(m.createdAt).toLocaleString() : ""}
+              </p>
+            </div>
+            <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-wrap">{m.message}</p>
+
+            {m.reply && (
+              <div className="mt-2 bg-indigo-50 rounded-xl px-3 py-2">
+                <p className="text-[11px] font-bold text-indigo-600 mb-0.5">보낸 답변</p>
+                <p className="text-xs text-indigo-700 whitespace-pre-wrap">{m.reply}</p>
+              </div>
+            )}
+
+            <div className="mt-2.5 flex items-center gap-2">
+              <input
+                value={drafts[m.id] || ""}
+                onChange={(e) => setDrafts((d) => ({ ...d, [m.id]: e.target.value }))}
+                placeholder={m.reply ? "답변 수정하기" : "답변 입력"}
+                className="flex-1 bg-slate-50 rounded-lg px-3 py-2 text-xs ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+              />
+              <button
+                onClick={() => handleReply(m.id)}
+                disabled={!drafts[m.id]?.trim() || sendingId === m.id}
+                className={`text-xs font-bold px-3 py-2 rounded-lg shrink-0 ${
+                  !drafts[m.id]?.trim() || sendingId === m.id
+                    ? "bg-slate-200 text-slate-400"
+                    : "bg-indigo-600 text-white active:scale-95"
+                }`}
+              >
+                답변 보내기
+              </button>
+            </div>
+
+            <button
+              onClick={() => onClear(m.id)}
+              className="mt-2.5 text-xs font-bold text-emerald-600 bg-emerald-50 px-3 py-1.5 rounded-lg active:scale-95"
+            >
+              처리 완료
+            </button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// 휴관 관리: 방(전체/특정)·기간·사유를 지정해 예약을 차단
+function AdminClosures({ closures, onAdd, onDelete }) {
+  const todayKey = toDateKey(new Date());
+  const [roomId, setRoomId] = useState("all");
+  const [startDate, setStartDate] = useState(todayKey);
+  const [endDate, setEndDate] = useState(todayKey);
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState(null);
+
+  const list = useMemo(() => {
+    return Object.entries(closures || {})
+      .map(([id, c]) => ({ id, ...c }))
+      .sort((a, b) => (b.startDate || "").localeCompare(a.startDate || ""));
+  }, [closures]);
+
+  const handleAdd = async () => {
+    setError("");
+    if (!startDate || !endDate) {
+      setError("시작일과 종료일을 입력해주세요.");
+      return;
+    }
+    if (endDate < startDate) {
+      setError("종료일이 시작일보다 빠를 수 없어요.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onAdd({ roomId, startDate, endDate, reason: reason.trim() });
+      setReason("");
+    } catch (e) {
+      setError("휴관 등록에 실패했어요.");
+    }
+    setSubmitting(false);
+  };
+
+  const selectCls =
+    "flex-1 bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400";
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-3">
+      {/* 새 휴관 등록 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">새 휴관 등록</p>
+      <div className="bg-white rounded-2xl p-4 ring-1 ring-slate-200 flex flex-col gap-2.5 mb-5">
+        <select value={roomId} onChange={(e) => setRoomId(e.target.value)} className={selectCls}>
+          <option value="all">전체 방</option>
+          {ROOMS.map((r) => (
+            <option key={r.id} value={r.id}>{r.name}</option>
+          ))}
+        </select>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="date"
+            value={startDate}
+            onChange={(e) => setStartDate(e.target.value)}
+            className="flex-1 bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+          />
+          <span className="text-slate-400 text-sm">~</span>
+          <input
+            type="date"
+            value={endDate}
+            onChange={(e) => setEndDate(e.target.value)}
+            className="flex-1 bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+          />
+        </div>
+
+        <input
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder="사유 (예: 동아리 전체 행사, 방 공사 등)"
+          maxLength={60}
+          className="bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+        />
+
+        {error && <p className="text-xs text-rose-500 px-1">{error}</p>}
+
+        <button
+          onClick={handleAdd}
+          disabled={submitting}
+          className={`flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-sm font-bold ${
+            submitting ? "bg-slate-200 text-slate-400" : "bg-rose-600 text-white active:scale-[0.98]"
+          }`}
+        >
+          {submitting ? <Loader2 size={16} className="animate-spin" /> : (
+            <>
+              <Construction size={15} /> 휴관 등록
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* 등록된 휴관 목록 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">등록된 휴관 ({list.length}건)</p>
+      {list.length === 0 ? (
+        <p className="text-xs text-slate-400 px-1">등록된 휴관이 없어요.</p>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {list.map((c) => {
+            const roomLabel = c.roomId === "all" ? "전체 방" : ROOMS.find((r) => r.id === c.roomId)?.name || c.roomId;
+            const isPast = c.endDate < todayKey;
+            return (
+              <div
+                key={c.id}
+                className={`flex items-center justify-between rounded-2xl px-4 py-3.5 ring-1 ${
+                  isPast ? "bg-slate-50 ring-slate-100 opacity-60" : "bg-white ring-slate-200"
+                }`}
+              >
+                <div>
+                  <p className="text-sm font-bold text-slate-800">
+                    {roomLabel} <span className="text-slate-400 font-semibold">· {c.startDate} ~ {c.endDate}</span>
+                  </p>
+                  {c.reason && <p className="text-xs text-slate-500 mt-0.5">{c.reason}</p>}
+                </div>
+                <button
+                  onClick={() => setPendingDelete(c)}
+                  className="shrink-0 text-rose-500 bg-rose-50 p-2 rounded-xl active:scale-95"
+                  aria-label="휴관 삭제"
+                >
+                  <Trash2 size={15} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <ConfirmSheet
+        open={!!pendingDelete}
+        title="이 휴관을 해제할까요?"
+        desc={
+          pendingDelete
+            ? `${pendingDelete.roomId === "all" ? "전체 방" : ROOMS.find((r) => r.id === pendingDelete.roomId)?.name} · ${pendingDelete.startDate} ~ ${pendingDelete.endDate}`
+            : ""
+        }
+        confirmLabel="휴관 해제"
+        onConfirm={() => {
+          onDelete(pendingDelete.id);
+          setPendingDelete(null);
+        }}
+        onClose={() => setPendingDelete(null)}
+      />
+    </div>
+  );
+}
+
+// 예약 오픈 규칙(요일·시각) 설정
+function AdminBookingSchedule({ config, onSave }) {
+  const [weekday, setWeekday] = useState(config?.weekday ?? DEFAULT_BOOKING_OPEN.weekday);
+  const [hour, setHour] = useState(config?.hour ?? DEFAULT_BOOKING_OPEN.hour);
+  const [saving, setSaving] = useState(false);
+  const [savedMsg, setSavedMsg] = useState("");
+
+  useEffect(() => {
+    if (config) {
+      setWeekday(config.weekday);
+      setHour(config.hour);
+    }
+  }, [config]);
+
+  const dirty = weekday !== config?.weekday || hour !== config?.hour;
+
+  const handleSave = async () => {
+    setSaving(true);
+    await onSave({ weekday, hour });
+    setSaving(false);
+    setSavedMsg("저장됐어요");
+    setTimeout(() => setSavedMsg(""), 1500);
+  };
+
+  const selectCls =
+    "flex-1 bg-white rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400";
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-3">
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">예약 오픈 시점</p>
+      <div className="bg-white rounded-2xl p-4 ring-1 ring-slate-200 flex flex-col gap-3">
+        <p className="text-xs text-slate-500 leading-relaxed">
+          매주 아래 요일·시각이 되면, 그 주의 다음 한 주(월~일) 예약이 한꺼번에 열려요.
+        </p>
+        <div className="flex gap-2">
+          <select value={weekday} onChange={(e) => setWeekday(Number(e.target.value))} className={selectCls}>
+            {WEEKDAYS.map((w, i) => (
+              <option key={w} value={i}>{w}요일</option>
+            ))}
+          </select>
+          <select value={hour} onChange={(e) => setHour(Number(e.target.value))} className={selectCls}>
+            {Array.from({ length: 24 }, (_, h) => (
+              <option key={h} value={h}>{ampmHourLabel(h)}</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="bg-indigo-50 rounded-xl px-3 py-2.5">
+          <p className="text-xs font-semibold text-indigo-700">
+            현재 설정: 매주 {WEEKDAYS[weekday]}요일 {ampmHourLabel(hour)}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={handleSave}
+            disabled={!dirty || saving}
+            className={`flex-1 py-2.5 rounded-xl text-sm font-bold transition ${
+              !dirty || saving ? "bg-slate-200 text-slate-400" : "bg-indigo-600 text-white active:scale-[0.98]"
+            }`}
+          >
+            {saving ? <Loader2 size={16} className="animate-spin mx-auto" /> : "저장"}
+          </button>
+          {savedMsg && <span className="text-xs font-bold text-emerald-600">{savedMsg}</span>}
+        </div>
+        <p className="text-[11px] text-slate-400">
+          변경하면 모든 회원의 예약 화면에 실시간으로 반영돼요. 이미 오픈된 주는 그대로 유지돼요.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+// 이용 통계: 방별/시간대별/요일별/사유별/회원별 예약 현황 (기존 예약 데이터로 집계, 별도 저장 없음)
+function AdminStats({ reservations, users }) {
+  const stats = useMemo(() => {
+    const roomCounts = {};
+    ROOMS.forEach((r) => (roomCounts[r.id] = 0));
+    const hourCounts = {};
+    SLOTS.forEach((s) => (hourCounts[s.start] = 0));
+    const weekdayCounts = [0, 0, 0, 0, 0, 0, 0]; // WEEKDAYS 순서(일~토)와 동일 인덱스
+    const reasonCounts = {};
+    REASONS.forEach((r) => (reasonCounts[r.id] = 0));
+    const memberCounts = {}; // uid -> { username, count }
+    let total = 0;
+    let recurringCount = 0;
+
+    Object.entries(reservations || {}).forEach(([roomId, byDate]) => {
+      Object.entries(byDate || {}).forEach(([dateKey, bySlot]) => {
+        Object.entries(bySlot || {}).forEach(([slotId, res]) => {
+          total++;
+          if (roomCounts[roomId] !== undefined) roomCounts[roomId]++;
+          const slot = SLOTS.find((s) => s.id === slotId);
+          if (slot) hourCounts[slot.start] = (hourCounts[slot.start] || 0) + 1;
+          const weekday = new Date(`${dateKey}T00:00:00`).getDay();
+          weekdayCounts[weekday]++;
+          const reasonId = res.reason || "etc";
+          reasonCounts[reasonId] = (reasonCounts[reasonId] || 0) + 1;
+          if (res.recurring) recurringCount++;
+          const key = res.ownerUid || res.owner || "unknown";
+          if (!memberCounts[key]) memberCounts[key] = { uid: res.ownerUid, username: res.owner, count: 0 };
+          memberCounts[key].count++;
+        });
+      });
+    });
+
+    const topMembers = Object.values(memberCounts)
+      .map((m) => ({ ...m, name: m.uid ? users?.[m.uid]?.name : null }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    return {
+      total,
+      roomCounts,
+      hourCounts,
+      weekdayCounts,
+      reasonCounts,
+      topMembers,
+      recurringCount,
+      activeMembers: Object.keys(memberCounts).length,
+    };
+  }, [reservations, users]);
+
+  if (stats.total === 0) {
+    return (
+      <EmptyState
+        icon={<ClipboardList size={28} className="text-slate-300" />}
+        title="아직 예약 데이터가 없어요"
+        desc="예약이 쌓이면 여기에 통계가 표시돼요."
+      />
+    );
+  }
+
+  const BarRow = ({ label, count, max, color = "bg-indigo-500" }) => (
+    <div className="flex items-center gap-3">
+      <span className="text-xs font-semibold text-slate-500 w-16 shrink-0 text-right">{label}</span>
+      <div className="flex-1 h-5 bg-slate-100 rounded-full overflow-hidden">
+        <div
+          className={`h-full rounded-full ${color}`}
+          style={{ width: max > 0 ? `${Math.max((count / max) * 100, count > 0 ? 4 : 0)}%` : "0%" }}
+        />
+      </div>
+      <span className="text-xs font-bold text-slate-600 w-6 text-right shrink-0">{count}</span>
+    </div>
+  );
+
+  const maxRoom = Math.max(1, ...ROOMS.map((r) => stats.roomCounts[r.id] || 0));
+  const maxHour = Math.max(1, ...SLOTS.map((s) => stats.hourCounts[s.start] || 0));
+  const maxWeekday = Math.max(1, ...stats.weekdayCounts);
+  const maxReason = Math.max(1, ...REASONS.map((r) => stats.reasonCounts[r.id] || 0));
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-3">
+      {/* 요약 카드 */}
+      <div className="grid grid-cols-3 gap-2 mb-5">
+        <div className="bg-white rounded-2xl p-3 ring-1 ring-slate-200 text-center">
+          <p className="text-xl font-black text-slate-800">{stats.total}</p>
+          <p className="text-[11px] text-slate-400 mt-0.5">총 예약</p>
+        </div>
+        <div className="bg-white rounded-2xl p-3 ring-1 ring-slate-200 text-center">
+          <p className="text-xl font-black text-slate-800">{stats.activeMembers}</p>
+          <p className="text-[11px] text-slate-400 mt-0.5">이용 회원 수</p>
+        </div>
+        <div className="bg-white rounded-2xl p-3 ring-1 ring-slate-200 text-center">
+          <p className="text-xl font-black text-slate-800">{stats.recurringCount}</p>
+          <p className="text-[11px] text-slate-400 mt-0.5">정기 예약</p>
+        </div>
+      </div>
+
+      {/* 방별 이용 현황 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">방별 이용 현황</p>
+      <div className="bg-white rounded-2xl p-4 ring-1 ring-slate-200 flex flex-col gap-2.5 mb-5">
+        {ROOMS.map((r) => (
+          <BarRow key={r.id} label={r.name} count={stats.roomCounts[r.id] || 0} max={maxRoom} color="bg-indigo-500" />
+        ))}
+      </div>
+
+      {/* 요일별 인기 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">요일별 이용 현황</p>
+      <div className="bg-white rounded-2xl p-4 ring-1 ring-slate-200 flex flex-col gap-2 mb-5">
+        {WEEKDAYS.map((w, i) => (
+          <BarRow key={w} label={`${w}요일`} count={stats.weekdayCounts[i]} max={maxWeekday} color="bg-violet-500" />
+        ))}
+      </div>
+
+      {/* 시간대별 인기 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">시간대별 이용 현황</p>
+      <div className="bg-white rounded-2xl p-4 ring-1 ring-slate-200 flex flex-col gap-2 mb-5">
+        {SLOTS.map((s) => (
+          <BarRow key={s.id} label={`${s.start}시`} count={stats.hourCounts[s.start] || 0} max={maxHour} color="bg-emerald-500" />
+        ))}
+      </div>
+
+      {/* 사유별 비율 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">예약 사유 비율</p>
+      <div className="bg-white rounded-2xl p-4 ring-1 ring-slate-200 flex flex-col gap-2.5 mb-5">
+        {REASONS.map((r) => (
+          <BarRow
+            key={r.id}
+            label={r.label}
+            count={stats.reasonCounts[r.id] || 0}
+            max={maxReason}
+            color={r.dot}
+          />
+        ))}
+      </div>
+
+      {/* 회원별 이용 랭킹 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">회원별 이용 랭킹 (상위 10명)</p>
+      <div className="bg-white rounded-2xl ring-1 ring-slate-200 divide-y divide-slate-100 mb-3">
+        {stats.topMembers.map((m, i) => (
+          <div key={m.uid || m.username || i} className="flex items-center gap-3 px-4 py-2.5">
+            <span
+              className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black shrink-0 ${
+                i === 0
+                  ? "bg-amber-100 text-amber-700"
+                  : i === 1
+                  ? "bg-slate-200 text-slate-600"
+                  : i === 2
+                  ? "bg-orange-100 text-orange-700"
+                  : "bg-slate-50 text-slate-400"
+              }`}
+            >
+              {i + 1}
+            </span>
+            <span className="text-sm font-semibold text-slate-700 flex-1 min-w-0 truncate">
+              {m.username}
+              {m.name && <span className="text-slate-400 font-normal"> ({m.name})</span>}
+            </span>
+            <span className="text-sm font-black text-slate-800">{m.count}건</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+
+// 회원 명단: 아이디·이름·학년·악기
+function AdminMembers({ nickname, users, onDelete, onToggleDormant, onBulkPromote, onBulkSetInstrument, onUpdateMemberFields }) {
+  // sortKey: grade-asc | grade-desc | instrument
+  const [sortKey, setSortKey] = useState("grade-asc");
+  // mode: normal | gradeAdjust | instrumentPick
+  const [mode, setMode] = useState("normal");
+  const [selectedUids, setSelectedUids] = useState(() => new Set());
+  const [bulkInstrument, setBulkInstrument] = useState(INSTRUMENTS[0]);
+  const [confirm, setConfirm] = useState(null); // { type: 'delete'|'dormant'|'promote', user? }
+  const [detailMember, setDetailMember] = useState(null); // 개별 상세 팝업 대상
+
+  const list = useMemo(() => {
+    const arr = Object.entries(users || {}).map(([uid, u]) => ({ uid, ...u }));
+    const gradeIdx = (g) => {
+      const i = GRADES.indexOf(g);
+      return i === -1 ? 999 : i;
+    };
+    const instIdx = (ins) => {
+      const i = INSTRUMENTS.indexOf(ins);
+      return i === -1 ? 999 : i;
+    };
+    arr.sort((a, b) => {
+      // 휴면 계정은 항상 최하단
+      if (!!a.dormant !== !!b.dormant) return a.dormant ? 1 : -1;
+      if (sortKey === "instrument") {
+        const ii = instIdx(a.instrument) - instIdx(b.instrument);
+        if (ii !== 0) return ii;
+        return (a.name || "").localeCompare(b.name || "");
+      }
+      const gi = gradeIdx(a.grade) - gradeIdx(b.grade);
+      const dir = sortKey === "grade-desc" ? -1 : 1;
+      if (gi !== 0) return gi * dir;
+      return (a.name || "").localeCompare(b.name || "");
+    });
+    return arr;
+  }, [users, sortKey]);
+
+  const toggleSelect = (uid) => {
+    setSelectedUids((prev) => {
+      const next = new Set(prev);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
+      return next;
+    });
+  };
+
+  const enterGradeAdjust = () => {
+    // 휴면이 아닌 전원을 기본 선택 상태로 시작 (체크 해제로 제외 가능)
+    setSelectedUids(new Set(list.filter((u) => !u.dormant).map((u) => u.uid)));
+    setMode("gradeAdjust");
+  };
+  const enterInstrumentPick = () => {
+    setSelectedUids(new Set());
+    setMode("instrumentPick");
+  };
+  const exitMode = () => {
+    setMode("normal");
+    setSelectedUids(new Set());
+  };
+
+  // 진급 시 실제로 무슨 일이 벌어지는지 미리 계산 (본과4학년은 자동 휴면)
+  const promotePreview = useMemo(() => {
+    let advance = 0;
+    let graduate = 0;
+    selectedUids.forEach((uid) => {
+      const u = users?.[uid];
+      if (!u || u.dormant) return;
+      const idx = GRADES.indexOf(u.grade);
+      if (idx === -1) return;
+      if (idx === GRADES.length - 1) graduate++;
+      else advance++;
+    });
+    return { advance, graduate };
+  }, [selectedUids, users]);
+
+  const handleApplyInstrument = () => {
+    if (selectedUids.size === 0) return;
+    onBulkSetInstrument(Array.from(selectedUids), bulkInstrument);
+    exitMode();
+  };
+
+  if (list.length === 0) {
+    return (
+      <EmptyState
+        icon={<GraduationCap size={28} className="text-slate-300" />}
+        title="가입한 회원이 없어요"
+        desc="회원가입을 하면 여기에 이름·학년·악기가 표시돼요."
+      />
+    );
+  }
+
+  const SORTS = [
+    { id: "grade-asc", label: "학년↑" },
+    { id: "grade-desc", label: "학년↓" },
+    { id: "instrument", label: "악기순" },
+  ];
+
+  const pickMode = mode !== "normal";
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-3 pb-24">
+      {/* 전체 학년 일괄 조정 / 악기 일괄 변경 진입 버튼 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">일괄 관리</p>
+      <div className="flex gap-2 mb-4">
+        {mode === "normal" ? (
+          <>
+            <button
+              onClick={enterGradeAdjust}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-sm font-bold bg-white ring-1 ring-slate-200 text-slate-700 active:scale-[0.98]"
+            >
+              <GraduationCap size={15} className="text-indigo-500" /> 전체 진급
+            </button>
+            <button
+              onClick={enterInstrumentPick}
+              className="flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-sm font-bold bg-white ring-1 ring-slate-200 text-slate-700 active:scale-[0.98]"
+            >
+              <Music size={15} className="text-indigo-500" /> 악기 일괄 변경
+            </button>
+          </>
+        ) : (
+          <button
+            onClick={exitMode}
+            className="flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-xl text-sm font-bold bg-rose-50 text-rose-500 active:scale-[0.98]"
+          >
+            <X size={15} /> {mode === "gradeAdjust" ? "진급 취소" : "선택 취소"}
+          </button>
+        )}
+      </div>
+
+      {/* 정렬 컨트롤 */}
+      <div className="flex items-center gap-1.5 mb-3">
+        <span className="text-[11px] text-slate-400 mr-1">정렬</span>
+        {SORTS.map((s) => (
+          <button
+            key={s.id}
+            onClick={() => setSortKey(s.id)}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${
+              sortKey === s.id ? "bg-indigo-600 text-white" : "bg-white text-slate-500 ring-1 ring-slate-200"
+            }`}
+          >
+            {s.label}
+          </button>
+        ))}
+      </div>
+
+      {mode === "gradeAdjust" && (
+        <p className="text-[11px] text-indigo-600 font-semibold px-1 mb-2">
+          진급 대상에서 빼려면 체크를 해제하세요. 본과4학년은 진급 대상이 되면 자동으로 휴면 처리돼요.
+        </p>
+      )}
+      <p className="text-[11px] text-slate-400 px-1 mb-2">
+        {pickMode ? `${selectedUids.size}명 선택됨` : `총 ${list.length}명`}
+      </p>
+
+      <div className="flex flex-col gap-2">
+        {list.map((u) => {
+          const dormant = !!u.dormant;
+          const checked = selectedUids.has(u.uid);
+          // gradeAdjust 모드에서 휴면 계정은 대상에서 제외(선택 불가)
+          const disabledForGrade = mode === "gradeAdjust" && dormant;
+          const rowClickable = pickMode ? !disabledForGrade : true;
+
+          return (
+            <div
+              key={u.uid}
+              onClick={() => {
+                if (!rowClickable) return;
+                if (pickMode) toggleSelect(u.uid);
+                else setDetailMember(u);
+              }}
+              className={`flex items-center gap-3 rounded-2xl px-4 py-3 ring-1 transition ${
+                dormant ? "bg-slate-100 ring-slate-200 opacity-70" : "bg-white ring-slate-200"
+              } ${rowClickable ? "cursor-pointer active:scale-[0.99]" : ""} ${
+                checked ? "ring-2 ring-indigo-400 bg-indigo-50/40" : ""
+              }`}
+            >
+              {pickMode ? (
+                disabledForGrade ? (
+                  <div className="w-6 h-6 rounded-lg shrink-0 flex items-center justify-center bg-slate-100">
+                    <Lock size={12} className="text-slate-300" />
+                  </div>
+                ) : (
+                  <div
+                    className={`w-6 h-6 rounded-lg shrink-0 flex items-center justify-center ${
+                      checked ? "bg-indigo-600" : "bg-slate-100 ring-1 ring-slate-300"
+                    }`}
+                  >
+                    {checked && <Check size={14} className="text-white" />}
+                  </div>
+                )
+              ) : (
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                    dormant ? "bg-slate-200" : "bg-indigo-50"
+                  }`}
+                >
+                  <User size={18} className={dormant ? "text-slate-400" : "text-indigo-500"} />
+                </div>
+              )}
+              <div className="flex-1 min-w-0">
+                <p className={`text-sm font-bold ${dormant ? "text-slate-500" : "text-slate-800"}`}>
+                  {u.name} <span className="text-slate-400 font-semibold">· {u.username}</span>
+                  {dormant && (
+                    <span className="ml-1 text-[10px] font-bold text-slate-500 bg-slate-200 px-1.5 py-0.5 rounded-md">휴면</span>
+                  )}
+                </p>
+                {/* 휴면이면 학년 숨김 → 악기만 표시 */}
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {dormant ? u.instrument : `${u.grade} · ${u.instrument}`}
+                </p>
+              </div>
+              {mode === "normal" && <ChevronRight size={16} className="text-slate-300 shrink-0" />}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* 악기 일괄 변경 하단 고정 바 */}
+      {mode === "instrumentPick" && (
+        <div className="fixed bottom-0 left-0 right-0 mx-auto max-w-[430px] bg-white border-t border-slate-200 px-4 py-3 flex items-center gap-2 shadow-[0_-4px_16px_rgba(0,0,0,0.06)]">
+          <select
+            value={bulkInstrument}
+            onChange={(e) => setBulkInstrument(e.target.value)}
+            className="flex-1 bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+          >
+            {INSTRUMENTS.map((i) => (
+              <option key={i} value={i}>{i}</option>
+            ))}
+          </select>
+          <button
+            onClick={handleApplyInstrument}
+            disabled={selectedUids.size === 0}
+            className={`px-4 py-2.5 rounded-xl text-sm font-bold ${
+              selectedUids.size === 0 ? "bg-slate-200 text-slate-400" : "bg-indigo-600 text-white active:scale-[0.98]"
+            }`}
+          >
+            {selectedUids.size}명에 적용
+          </button>
+        </div>
+      )}
+
+      {/* 전체 진급 하단 고정 바 */}
+      {mode === "gradeAdjust" && (
+        <div className="fixed bottom-0 left-0 right-0 mx-auto max-w-[430px] bg-white border-t border-slate-200 px-4 py-3 shadow-[0_-4px_16px_rgba(0,0,0,0.06)]">
+          <button
+            onClick={() => setConfirm({ type: "promote" })}
+            disabled={selectedUids.size === 0}
+            className={`w-full py-3 rounded-xl text-sm font-bold ${
+              selectedUids.size === 0 ? "bg-slate-200 text-slate-400" : "bg-indigo-600 text-white active:scale-[0.98]"
+            }`}
+          >
+            {selectedUids.size}명 진급 적용
+          </button>
+        </div>
+      )}
+
+      {/* 개별 회원 상세 팝업: 학년/악기 수정 + 휴면/삭제 */}
+      {detailMember && (
+        <MemberDetailSheet
+          member={detailMember}
+          nickname={nickname}
+          onSaveFields={(fields) => onUpdateMemberFields(detailMember.uid, fields)}
+          onRequestDormant={() => setConfirm({ type: "dormant", user: detailMember })}
+          onRequestDelete={() => setConfirm({ type: "delete", user: detailMember })}
+          onClose={() => setDetailMember(null)}
+        />
+      )}
+
+      <ConfirmSheet
+        open={!!confirm}
+        title={
+          confirm?.type === "delete"
+            ? confirm?.user?.username === nickname
+              ? "내 계정을 삭제할까요?"
+              : "이 회원을 삭제할까요?"
+            : confirm?.type === "dormant"
+            ? confirm?.user?.dormant
+              ? "휴면을 해제할까요?"
+              : "휴면 처리할까요?"
+            : "선택한 인원을 진급시킬까요?"
+        }
+        desc={
+          confirm?.type === "delete"
+            ? confirm.user.username === nickname
+              ? "내 회원 정보가 삭제되고 바로 로그아웃돼요."
+              : `${confirm.user.name}(${confirm.user.username})님의 회원 정보가 삭제돼요.`
+            : confirm?.type === "dormant"
+            ? confirm.user.dormant
+              ? `${confirm.user.name}님을 다시 활동 상태로 되돌려요.`
+              : `${confirm.user.name}님을 휴면 처리해요. 예약하기는 막히고 명단 최하단으로 내려가요.`
+            : confirm?.type === "promote"
+            ? `${promotePreview.advance}명은 학년이 한 단계 올라가고, ${promotePreview.graduate}명(본과4학년)은 자동으로 휴면 처리돼요.`
+            : ""
+        }
+        confirmLabel={
+          confirm?.type === "delete"
+            ? "삭제"
+            : confirm?.type === "dormant"
+            ? confirm?.user?.dormant
+              ? "휴면 해제"
+              : "휴면 처리"
+            : "진급 적용"
+        }
+        onConfirm={() => {
+          if (confirm.type === "delete") {
+            onDelete(confirm.user);
+            setDetailMember(null);
+          } else if (confirm.type === "dormant") {
+            onToggleDormant(confirm.user);
+            setDetailMember(null);
+          } else if (confirm.type === "promote") {
+            onBulkPromote(Array.from(selectedUids));
+            exitMode();
+          }
+          setConfirm(null);
+        }}
+        onClose={() => setConfirm(null)}
+      />
+    </div>
+  );
+}
+
+// 개별 회원 상세 팝업: 학년·악기 수정 + 휴면/삭제 버튼
+function MemberDetailSheet({ member, nickname, onSaveFields, onRequestDormant, onRequestDelete, onClose }) {
+  const [grade, setGrade] = useState(member.grade || GRADES[0]);
+  const [instrument, setInstrument] = useState(member.instrument || INSTRUMENTS[0]);
+  const [saving, setSaving] = useState(false);
+  const [savedMsg, setSavedMsg] = useState("");
+  const dormant = !!member.dormant;
+  const isMe = member.username === nickname;
+
+  const dirty = grade !== member.grade || instrument !== member.instrument;
+
+  const handleSave = async () => {
+    setSaving(true);
+    await onSaveFields({ grade, instrument });
+    setSaving(false);
+    setSavedMsg("저장됐어요");
+    setTimeout(() => setSavedMsg(""), 1200);
+  };
+
+  return (
+    <div className="absolute inset-0 z-20 flex items-end justify-center bg-black/40" onClick={onClose}>
+      <div
+        className="w-full bg-white rounded-t-3xl px-6 pt-6 pb-8 animate-[slideUp_.2s_ease]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-5" />
+
+        <div className="flex items-center gap-3 mb-5">
+          <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${dormant ? "bg-slate-200" : "bg-indigo-50"}`}>
+            <User size={22} className={dormant ? "text-slate-400" : "text-indigo-500"} />
+          </div>
+          <div>
+            <p className="text-base font-black text-slate-800">
+              {member.name} {isMe && <span className="text-[10px] font-bold text-indigo-500 bg-indigo-50 px-1.5 py-0.5 rounded-md ml-1">나</span>}
+            </p>
+            <p className="text-xs text-slate-400">{member.username}</p>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2.5">
+          <div className="flex gap-2">
+            <select
+              value={grade}
+              onChange={(e) => setGrade(e.target.value)}
+              className="flex-1 bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+            >
+              {GRADES.map((g) => (
+                <option key={g} value={g}>{g}</option>
+              ))}
+            </select>
+            <select
+              value={instrument}
+              onChange={(e) => setInstrument(e.target.value)}
+              className="flex-1 bg-slate-50 rounded-xl px-3 py-2.5 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+            >
+              {INSTRUMENTS.map((i) => (
+                <option key={i} value={i}>{i}</option>
+              ))}
+            </select>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleSave}
+              disabled={!dirty || saving}
+              className={`flex-1 py-3 rounded-xl text-sm font-bold ${
+                !dirty || saving ? "bg-slate-200 text-slate-400" : "bg-indigo-600 text-white active:scale-[0.98]"
+              }`}
+            >
+              {saving ? <Loader2 size={16} className="animate-spin mx-auto" /> : "학년·악기 저장"}
+            </button>
+            {savedMsg && <span className="text-xs font-bold text-emerald-600 shrink-0">{savedMsg}</span>}
+          </div>
+        </div>
+
+        <div className="h-px bg-slate-100 my-4" />
+
+        <div className="flex gap-2">
+          <button
+            onClick={onRequestDormant}
+            className={`flex-1 flex items-center justify-center gap-1.5 py-3 rounded-xl text-sm font-bold ${
+              dormant ? "bg-emerald-50 text-emerald-600" : "bg-slate-100 text-slate-600"
+            }`}
+          >
+            {dormant ? "휴면 해제" : "휴면 처리"}
+          </button>
+          <button
+            onClick={onRequestDelete}
+            className="flex-1 flex items-center justify-center gap-1.5 py-3 rounded-xl text-sm font-bold bg-rose-50 text-rose-500"
+          >
+            <Trash2 size={14} /> 회원 삭제
+          </button>
+        </div>
+
+        <button
+          onClick={onClose}
+          className="w-full mt-3 py-2.5 rounded-xl text-sm font-bold text-slate-400"
+        >
+          닫기
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// 전체 예약 관리: 날짜를 골라 모든 방·모든 사람의 예약을 보고 취소
+function AdminReservations({ users, reservations, onCancel, onCancelSeries }) {
+  const [date, setDate] = useState(() => new Date());
+  const [pendingCancel, setPendingCancel] = useState(null);
+  const [pendingCancelSeries, setPendingCancelSeries] = useState(null); // 정기예약 전체 취소 확인용
+  const [detailItem, setDetailItem] = useState(null); // 상세 팝업 대상
+
+  const dateKey = toDateKey(date);
+
+  const list = useMemo(() => {
+    const out = [];
+    ROOMS.forEach((room) => {
+      const map = reservations?.[room.id]?.[dateKey];
+      if (!map) return;
+      Object.entries(map).forEach(([slotId, res]) => {
+        const slot = SLOTS.find((s) => s.id === slotId);
+        if (!slot) return;
+        const profile = res.ownerUid ? users?.[res.ownerUid] : null;
+        out.push({
+          key: `${room.id}-${slotId}`,
+          roomId: room.id,
+          roomName: room.name,
+          slotId,
+          slotLabel: slot.label,
+          start: slot.start,
+          owner: res.owner,
+          reason: res.reason || "etc",
+          recurring: !!res.recurring,
+          seriesId: res.seriesId || null,
+          createdAt: res.createdAt || null,
+          realName: profile?.name || null,
+          grade: profile?.grade || null,
+          instrument: profile?.instrument || null,
+          dormant: !!profile?.dormant,
+        });
+      });
+    });
+    return out.sort((a, b) => a.start - b.start);
+  }, [reservations, users, dateKey]);
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* 날짜 이동 */}
+      <div className="px-4 pb-2 shrink-0">
+        <div className="flex items-center justify-between bg-white rounded-2xl px-2 py-2 ring-1 ring-slate-200">
+          <button
+            onClick={() => setDate((d) => addDays(d, -1))}
+            aria-label="이전 날짜"
+            className="w-10 h-10 flex items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100"
+          >
+            <ChevronLeft size={20} />
+          </button>
+          <span className="text-base font-bold text-slate-800">{formatHeaderDate(date)}</span>
+          <button
+            onClick={() => setDate((d) => addDays(d, 1))}
+            aria-label="다음 날짜"
+            className="w-10 h-10 flex items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100"
+          >
+            <ChevronRight size={20} />
+          </button>
+        </div>
+        {dateKey !== toDateKey(new Date()) && (
+          <button
+            onClick={() => setDate(new Date())}
+            className="mt-2 w-full py-2 rounded-xl text-xs font-bold text-indigo-600 bg-indigo-50 active:scale-[0.98]"
+          >
+            오늘로 이동
+          </button>
+        )}
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-4 pb-4">
+        {list.length === 0 ? (
+          <p className="text-sm text-slate-400 text-center py-10">이 날엔 예약이 없어요</p>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {list.map((item) => {
+              const rs = reasonOf(item.reason);
+              return (
+                <button
+                  key={item.key}
+                  onClick={() => setDetailItem(item)}
+                  className="flex items-center justify-between bg-white rounded-2xl px-4 py-3.5 ring-1 ring-slate-200 text-left active:scale-[0.99] transition"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${rs.dot}`} aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-800 truncate">
+                        {item.roomName} · {item.slotLabel}
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5 truncate">
+                        {item.owner}
+                        {item.realName && <span className="text-slate-400"> ({item.realName})</span>}
+                        {item.recurring && <span className="text-indigo-500 font-bold"> (정기)</span>}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight size={16} className="text-slate-300 shrink-0" />
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* 예약 상세 팝업 */}
+      {detailItem && (
+        <div
+          className="absolute inset-0 z-20 flex items-end justify-center bg-black/40"
+          onClick={() => setDetailItem(null)}
+        >
+          <div
+            className="w-full bg-white rounded-t-3xl px-6 pt-6 pb-8 animate-[slideUp_.2s_ease]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-5" />
+
+            <div className="flex items-center gap-3 mb-5">
+              <div className="w-12 h-12 rounded-2xl bg-indigo-50 flex items-center justify-center shrink-0">
+                <User size={22} className="text-indigo-500" />
+              </div>
+              <div>
+                <p className="text-base font-black text-slate-800">
+                  {detailItem.realName || detailItem.owner}
+                  {detailItem.dormant && (
+                    <span className="ml-1.5 text-[10px] font-bold text-slate-500 bg-slate-200 px-1.5 py-0.5 rounded-md">휴면</span>
+                  )}
+                </p>
+                <p className="text-xs text-slate-400">{detailItem.owner}</p>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2 bg-slate-50 rounded-2xl p-4 text-sm">
+              <Row label="동아리방" value={detailItem.roomName} />
+              <Row label="날짜" value={formatHeaderDate(date)} />
+              <Row label="시간" value={detailItem.slotLabel} />
+              <Row
+                label="사유"
+                value={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className={`w-2 h-2 rounded-full ${reasonOf(detailItem.reason).dot}`} aria-hidden="true" />
+                    {reasonOf(detailItem.reason).label}
+                  </span>
+                }
+              />
+              {detailItem.grade && <Row label="학년" value={detailItem.grade} />}
+              {detailItem.instrument && <Row label="악기" value={detailItem.instrument} />}
+              {detailItem.recurring && <Row label="유형" value="매주 반복 예약(정기)" />}
+              {detailItem.createdAt && (
+                <Row label="예약 시각" value={new Date(detailItem.createdAt).toLocaleString()} />
+              )}
+            </div>
+
+            <button
+              onClick={() => {
+                setPendingCancel(detailItem);
+                setDetailItem(null);
+              }}
+              className="w-full mt-4 flex items-center justify-center gap-1.5 py-3.5 rounded-2xl bg-rose-50 text-rose-600 font-bold text-sm active:scale-[0.98]"
+            >
+              <Trash2 size={15} /> {detailItem.recurring ? "이 날짜만 취소" : "이 예약 취소"}
+            </button>
+            {detailItem.recurring && detailItem.seriesId && (
+              <button
+                onClick={() => {
+                  setPendingCancelSeries(detailItem);
+                  setDetailItem(null);
+                }}
+                className="w-full mt-2 flex items-center justify-center gap-1.5 py-3.5 rounded-2xl bg-rose-100 text-rose-700 font-bold text-sm active:scale-[0.98]"
+              >
+                <Trash2 size={15} /> 정기예약 전체 취소 (4주)
+              </button>
+            )}
+            <button
+              onClick={() => setDetailItem(null)}
+              className="w-full mt-2 py-2.5 rounded-xl text-sm font-bold text-slate-400"
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
+
+      <ConfirmSheet
+        open={!!pendingCancel}
+        title="이 예약을 취소할까요?"
+        desc={pendingCancel ? `${pendingCancel.roomName} · ${formatHeaderDate(date)} · ${pendingCancel.slotLabel} · ${pendingCancel.owner}` : ""}
+        confirmLabel="예약 취소"
+        onConfirm={() => {
+          onCancel(pendingCancel.roomId, dateKey, pendingCancel.slotId);
+          setPendingCancel(null);
+        }}
+        onClose={() => setPendingCancel(null)}
+      />
+
+      <ConfirmSheet
+        open={!!pendingCancelSeries}
+        title="정기예약 전체를 취소할까요?"
+        desc={
+          pendingCancelSeries
+            ? `${pendingCancelSeries.roomName} · ${pendingCancelSeries.slotLabel} · ${pendingCancelSeries.owner}님의 4주치 정기예약이 모두 취소돼요.`
+            : ""
+        }
+        confirmLabel="전체 취소"
+        onConfirm={() => {
+          onCancelSeries(pendingCancelSeries.seriesId);
+          setPendingCancelSeries(null);
+        }}
+        onClose={() => setPendingCancelSeries(null)}
+      />
+    </div>
+  );
+}
+
+// 관리자 관리: 현재 관리자 목록 + 새 관리자 추가/제거
+function AdminAdmins({ nickname, users, admins, onGrant, onRevoke }) {
+  const [selectedUid, setSelectedUid] = useState("");
+  const [pendingRevoke, setPendingRevoke] = useState(null);
+
+  const userList = useMemo(
+    () => Object.entries(users || {}).map(([uid, u]) => ({ uid, ...u })),
+    [users]
+  );
+
+  const adminList = useMemo(() => {
+    return Object.keys(admins || {}).map((uid) => {
+      const profile = users?.[uid];
+      return { uid, username: profile?.username || uid.slice(0, 8), name: profile?.name || "" };
+    });
+  }, [admins, users]);
+
+  const nonAdminUsers = userList.filter((u) => !admins?.[u.uid]);
+  const canRevoke = adminList.length > 1; // 최소 1명은 남겨둠
+
+  const handleGrant = () => {
+    if (!selectedUid) return;
+    onGrant(selectedUid);
+    setSelectedUid("");
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-3">
+      {/* 관리자 추가 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">관리자 추가</p>
+      <div className="flex gap-2 mb-5">
+        <select
+          value={selectedUid}
+          onChange={(e) => setSelectedUid(e.target.value)}
+          className="flex-1 bg-white rounded-xl px-3 py-3 text-sm ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-indigo-400"
+        >
+          <option value="">회원을 선택하세요</option>
+          {nonAdminUsers.map((u) => (
+            <option key={u.uid} value={u.uid}>
+              {u.username} ({u.name})
+            </option>
+          ))}
+        </select>
+        <button
+          onClick={handleGrant}
+          disabled={!selectedUid}
+          className={`px-4 rounded-xl text-sm font-bold ${
+            selectedUid ? "bg-indigo-600 text-white active:scale-[0.98]" : "bg-slate-200 text-slate-400"
+          }`}
+        >
+          추가
+        </button>
+      </div>
+
+      {/* 현재 관리자 목록 */}
+      <p className="text-xs font-bold text-slate-500 px-1 mb-2">현재 관리자 ({adminList.length}명)</p>
+      <div className="flex flex-col gap-2">
+        {adminList.map((a) => (
+          <div key={a.uid} className="flex items-center justify-between bg-white rounded-2xl px-4 py-3 ring-1 ring-slate-200">
+            <div className="flex items-center gap-2">
+              <ShieldCheck size={16} className="text-indigo-500" />
+              <span className="text-sm font-bold text-slate-800">{a.username}</span>
+              {a.name && <span className="text-xs text-slate-400">({a.name})</span>}
+              {a.username === nickname && (
+                <span className="text-[10px] font-bold text-indigo-500 bg-indigo-50 px-1.5 py-0.5 rounded-md">나</span>
+              )}
+            </div>
+            <button
+              onClick={() => canRevoke && setPendingRevoke(a)}
+              disabled={!canRevoke}
+              className={`flex items-center gap-1 text-xs font-bold px-3 py-2 rounded-xl active:scale-95 ${
+                canRevoke ? "text-rose-500 bg-rose-50" : "text-slate-300 bg-slate-50"
+              }`}
+            >
+              <Trash2 size={13} /> 해제
+            </button>
+          </div>
+        ))}
+      </div>
+      {!canRevoke && (
+        <p className="text-[11px] text-slate-400 mt-2 px-1">관리자가 한 명뿐이면 해제할 수 없어요.</p>
+      )}
+
+      <ConfirmSheet
+        open={!!pendingRevoke}
+        title="관리자 권한을 해제할까요?"
+        desc={pendingRevoke ? `${pendingRevoke.username}님의 관리자 권한이 사라져요.` : ""}
+        confirmLabel="권한 해제"
+        onConfirm={() => {
+          onRevoke(pendingRevoke.uid);
+          setPendingRevoke(null);
+        }}
+        onClose={() => setPendingRevoke(null)}
+      />
+    </div>
+  );
+}
+
+// ============================================================
 // 홈 셸: 메뉴 → 예약(요일선택 → 시간선택) / 예약확인 / 캘린더 흐름
 // ============================================================
 function HomeShell({ nickname, onLogout }) {
@@ -1475,6 +4770,26 @@ function HomeShell({ nickname, onLogout }) {
   const [reservations, setReservations] = useState({});
   // 캘린더 이벤트 (행사·시험)
   const [calendarEvents, setCalendarEvents] = useState({});
+  // 휴관(임시 예약 차단) 목록 — 로그인한 사람이면 누구나 조회 가능(예약 화면에 이유 표시용)
+  const [closures, setClosures] = useState({});
+  // 내가 관리자인지 여부
+  const [isAdmin, setIsAdmin] = useState(false);
+  // 내 프로필 (휴면 여부 등)
+  const [myProfile, setMyProfile] = useState(null);
+  const [profileLoaded, setProfileLoaded] = useState(false); // 첫 스냅샷이 실제로 도착했는지(로딩중 vs 진짜 삭제됨 구분용)
+  const isDormant = !!myProfile?.dormant;
+  // 회원 프로필 { uid: { username, name, grade, instrument } } — 관리자만 전체 조회 가능
+  const [users, setUsers] = useState({});
+  // 현재 관리자 목록 { uid: true } — 관리자만 전체 조회 가능
+  const [admins, setAdmins] = useState({});
+  // 비밀번호 재설정 요청 목록 — 관리자만 조회 가능
+  const [resetRequests, setResetRequests] = useState({});
+  // 도움말 위젯을 통한 문의 목록 — 관리자만 조회 가능
+  const [supportMessages, setSupportMessages] = useState({});
+  // 도움말 위젯을 통한 버그 제보 목록 — 관리자만 조회 가능
+  const [bugReports, setBugReports] = useState({});
+  // 예약 오픈 규칙(요일·시각) — 관리자가 바꿀 수 있음, 기본값은 일요일 11시
+  const [bookingOpenConfig, setBookingOpenConfig] = useState(DEFAULT_BOOKING_OPEN);
 
   useEffect(() => {
     const reservationsRef = ref(db, "clubRoomScheduler/reservations");
@@ -1492,20 +4807,148 @@ function HomeShell({ nickname, onLogout }) {
     return unsub;
   }, []);
 
+  useEffect(() => {
+    const configRef = ref(db, "clubRoomScheduler/settings/bookingOpen");
+    const unsub = onValue(configRef, (snap) => {
+      const val = snap.val();
+      setBookingOpenConfig(val && typeof val.weekday === "number" && typeof val.hour === "number" ? val : DEFAULT_BOOKING_OPEN);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    const closuresRef = ref(db, "clubRoomScheduler/roomClosures");
+    const unsub = onValue(closuresRef, (snap) => {
+      setClosures(snap.val() || {});
+    });
+    return unsub;
+  }, []);
+
+  // 내 관리자 여부 확인 (본인 uid 노드만 읽음 — 일반 사용자도 허용된 경로)
+  useEffect(() => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    const unsub = onValue(ref(db, `clubRoomScheduler/admins/${uid}`), (snap) => {
+      setIsAdmin(!!snap.val());
+    });
+    return unsub;
+  }, []);
+
+  // 내 프로필 구독 (본인 노드만 읽음 → 휴면 여부 파악)
+  useEffect(() => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    const unsub = onValue(ref(db, `clubRoomScheduler/users/${uid}`), (snap) => {
+      setMyProfile(snap.val() || null);
+      setProfileLoaded(true);
+    });
+    return unsub;
+  }, []);
+
+  // 프로필이 사라진 상태(관리자가 삭제함)면 즉시 로그아웃 + 이 기기에 저장된 로그인 정보도 삭제
+  // (profileLoaded로 "아직 로딩중"과 "정말로 삭제됨"을 구분해서, 로딩 중에 오작동하지 않게 함)
+  const selfDeletingRef = useRef(false); // 본인이 스스로 탈퇴한 경우 중복 알림/로그아웃 방지용
+  useEffect(() => {
+    if (profileLoaded && myProfile === null) {
+      if (selfDeletingRef.current) {
+        selfDeletingRef.current = false; // 이미 본인 탈퇴 흐름에서 로그아웃 처리 중 — 여기선 건너뜀
+        return;
+      }
+      clearRememberedLogin();
+      alert("계정 정보를 찾을 수 없어요. 관리자에 의해 삭제됐을 수 있어요. 로그아웃할게요.");
+      onLogout();
+    }
+  }, [profileLoaded, myProfile, onLogout]);
+
+  // 관리자일 때만 전체 회원·전체 관리자 목록을 구독 (보안 규칙상 관리자만 읽기 허용)
+  useEffect(() => {
+    if (!isAdmin) return;
+    const unsubUsers = onValue(ref(db, "clubRoomScheduler/users"), (snap) => {
+      setUsers(snap.val() || {});
+    });
+    const unsubAdmins = onValue(ref(db, "clubRoomScheduler/admins"), (snap) => {
+      setAdmins(snap.val() || {});
+    });
+    const unsubReset = onValue(ref(db, "clubRoomScheduler/passwordResetRequests"), (snap) => {
+      setResetRequests(snap.val() || {});
+    });
+    const unsubSupport = onValue(ref(db, "clubRoomScheduler/supportMessages"), (snap) => {
+      setSupportMessages(snap.val() || {});
+    });
+    const unsubBugs = onValue(ref(db, "clubRoomScheduler/bugReports"), (snap) => {
+      setBugReports(snap.val() || {});
+    });
+    return () => {
+      unsubUsers();
+      unsubAdmins();
+      unsubReset();
+      unsubSupport();
+      unsubBugs();
+    };
+  }, [isAdmin]);
+
+  // 재설정 요청 처리 완료 표시(삭제)
+  const clearResetRequest = useCallback(async (username) => {
+    await remove(ref(db, `clubRoomScheduler/passwordResetRequests/${username}`));
+  }, []);
+
+  // 문의 처리 완료 표시(삭제)
+  const clearSupportMessage = useCallback(async (id) => {
+    await remove(ref(db, `clubRoomScheduler/supportMessages/${id}`));
+  }, []);
+
+  // 문의에 답변 달기(처리완료 전까지 목록에 계속 남음)
+  const replySupportMessage = useCallback(async (id, replyText) => {
+    await update(ref(db, `clubRoomScheduler/supportMessages/${id}`), {
+      reply: replyText,
+      repliedAt: Date.now(),
+    });
+  }, []);
+
+  // 버그 제보 처리 완료 표시(삭제)
+  const clearBugReport = useCallback(async (id) => {
+    await remove(ref(db, `clubRoomScheduler/bugReports/${id}`));
+  }, []);
+
+  // 버그 제보에 답변 달기
+  const replyBugReport = useCallback(async (id, replyText) => {
+    await update(ref(db, `clubRoomScheduler/bugReports/${id}`), {
+      reply: replyText,
+      repliedAt: Date.now(),
+    });
+  }, []);
+
   const reserve = useCallback(
-    async (roomId, dateKey, slotId) => {
+    async (roomId, dateKey, slotId, reason, extra = {}, opts = {}) => {
       const uid = auth.currentUser?.uid;
-      if (!uid) return;
+      if (!uid) return { committed: false };
+      if (isDormant) {
+        if (!opts.silent) alert("휴면 계정은 예약할 수 없어요.");
+        return { committed: false };
+      }
       const slotRef = ref(db, `clubRoomScheduler/reservations/${roomId}/${dateKey}/${slotId}`);
       const result = await runTransaction(slotRef, (current) => {
         if (current) return;
-        return { owner: nickname, ownerUid: uid, avatar: "🧑‍💻", createdAt: Date.now() };
+        return {
+          owner: nickname,
+          ownerUid: uid,
+          avatar: "🧑‍💻",
+          reason: reason || "etc",
+          createdAt: Date.now(),
+          ...extra,
+        };
       });
-      if (!result.committed) {
-        alert("방금 다른 분이 먼저 예약했어요. 다른 시간을 골라주세요.");
+      if (!result.committed && !opts.silent) {
+        const conflictOwnerUid = result.snapshot?.val()?.ownerUid;
+        if (conflictOwnerUid && conflictOwnerUid === uid) {
+          alert("이미 이 시간에 예약하신 상태예요.");
+        } else {
+          alert("방금 다른 분이 먼저 예약했어요. 다른 시간을 골라주세요.");
+        }
       }
+      return result;
     },
-    [nickname]
+    [nickname, isDormant]
   );
 
   const cancel = useCallback(async (roomId, dateKey, slotId) => {
@@ -1514,6 +4957,26 @@ function HomeShell({ nickname, onLogout }) {
     const slotRef = ref(db, `clubRoomScheduler/reservations/${roomId}/${dateKey}/${slotId}`);
     await remove(slotRef);
   }, []);
+
+  // 정기예약 전체(같은 seriesId) 취소 — 관리자 전용
+  const cancelSeries = useCallback(
+    async (seriesId) => {
+      if (!seriesId) return;
+      const updates = {};
+      Object.entries(reservations || {}).forEach(([roomId, byDate]) => {
+        Object.entries(byDate || {}).forEach(([dateKey, bySlot]) => {
+          Object.entries(bySlot || {}).forEach(([slotId, res]) => {
+            if (res.seriesId === seriesId) {
+              updates[`${roomId}/${dateKey}/${slotId}`] = null;
+            }
+          });
+        });
+      });
+      if (Object.keys(updates).length === 0) return;
+      await update(ref(db, "clubRoomScheduler/reservations"), updates);
+    },
+    [reservations]
+  );
 
   // 캘린더 이벤트 저장 (새로 추가 or 수정)
   const saveCalendarEvent = useCallback(async (item) => {
@@ -1536,6 +4999,238 @@ function HomeShell({ nickname, onLogout }) {
     await remove(eventRef);
   }, []);
 
+  // 휴관(임시 예약 차단) 추가/삭제 — 관리자만 쓰기 가능(보안 규칙)
+  const addClosure = useCallback(
+    async ({ roomId, startDate, endDate, reason }) => {
+      const closuresRef = ref(db, "clubRoomScheduler/roomClosures");
+      await push(closuresRef, {
+        roomId,
+        startDate,
+        endDate,
+        reason: reason || "",
+        createdBy: nickname,
+        createdAt: Date.now(),
+      });
+    },
+    [nickname]
+  );
+  const deleteClosure = useCallback(async (closureId) => {
+    await remove(ref(db, `clubRoomScheduler/roomClosures/${closureId}`));
+  }, []);
+
+  // 예약 오픈 규칙(요일·시각) 변경 — 관리자만 쓰기 가능(보안 규칙)
+  const updateBookingOpenConfig = useCallback(async ({ weekday, hour }) => {
+    await set(ref(db, "clubRoomScheduler/settings/bookingOpen"), { weekday, hour });
+  }, []);
+
+  // 관리자 추가/제거 (본인도 관리자여야 규칙상 허용됨)
+  const grantAdmin = useCallback(async (uid) => {
+    await set(ref(db, `clubRoomScheduler/admins/${uid}`), true);
+  }, []);
+  const revokeAdmin = useCallback(async (uid) => {
+    await remove(ref(db, `clubRoomScheduler/admins/${uid}`));
+  }, []);
+
+  // 특정 uid의 모든 예약 기록을 한 번에 삭제 (캘린더 행사·시험은 손대지 않음)
+  const removeAllReservationsForUid = useCallback(
+    async (uid) => {
+      const updates = {};
+      Object.entries(reservations || {}).forEach(([roomId, byDate]) => {
+        Object.entries(byDate || {}).forEach(([dateKey, bySlot]) => {
+          Object.entries(bySlot || {}).forEach(([slotId, res]) => {
+            if (res.ownerUid === uid) {
+              updates[`${roomId}/${dateKey}/${slotId}`] = null;
+            }
+          });
+        });
+      });
+      if (Object.keys(updates).length === 0) return;
+      await update(ref(db, "clubRoomScheduler/reservations"), updates);
+    },
+    [reservations]
+  );
+
+  // 본인이 스스로 계정을 완전히 삭제 (비밀번호 재인증 필요) — Firebase 계정 자체까지 삭제되는 유일한 경로
+  const selfDeleteAccount = useCallback(
+    async (currentPassword) => {
+      const user = auth.currentUser;
+      if (!user) throw new Error("로그인이 필요해요.");
+
+      // 1) 비밀번호 재인증 먼저 — 틀리면 아무 데이터도 건드리지 않고 여기서 중단
+      try {
+        const cred = EmailAuthProvider.credential(user.email, currentPassword);
+        await reauthenticateWithCredential(user, cred);
+      } catch (e) {
+        if (e.code === "auth/wrong-password" || e.code === "auth/invalid-credential")
+          throw new Error("비밀번호가 일치하지 않아요.");
+        throw e;
+      }
+
+      // 2) 여기서부터는 되돌릴 수 없는 실제 삭제
+      selfDeletingRef.current = true;
+      const uid = user.uid;
+      await removeAllReservationsForUid(uid);
+      if (isAdmin) {
+        try {
+          await remove(ref(db, `clubRoomScheduler/admins/${uid}`));
+        } catch {
+          /* 무시 */
+        }
+      }
+      const username = myProfile?.username;
+      if (username) {
+        try {
+          await remove(ref(db, `clubRoomScheduler/usernameIndex/${username}`));
+        } catch {
+          /* 무시 */
+        }
+        try {
+          await remove(ref(db, `clubRoomScheduler/resetVerify/${username}`));
+        } catch {
+          /* 무시 */
+        }
+      }
+      try {
+        await remove(ref(db, `clubRoomScheduler/users/${uid}`));
+      } catch {
+        /* 무시 */
+      }
+
+      clearRememberedLogin();
+      await deleteUser(user); // Firebase 로그인 계정 자체를 완전히 삭제 (이 즉시 인증 상태가 로그아웃으로 바뀜)
+    },
+    [isAdmin, myProfile, removeAllReservationsForUid]
+  );
+
+  // 회원 삭제: users에서 제거. 본인 계정이면 삭제 후 로그아웃. 예약 내역도 함께 삭제.
+  const deleteMember = useCallback(
+    async (member) => {
+      const isSelf = member.uid === auth.currentUser?.uid;
+      if (isSelf) selfDeletingRef.current = true;
+      await remove(ref(db, `clubRoomScheduler/users/${member.uid}`));
+      await remove(ref(db, `clubRoomScheduler/admins/${member.uid}`)); // 관리자였다면 함께 정리
+      await removeAllReservationsForUid(member.uid); // 예약 내역 전체 삭제 (캘린더 행사·시험은 제외)
+      // 아이디 색인·본인확인 색인도 함께 정리(단, 실제 Firebase 계정 자체는 이걸로 안 지워짐 — 아래 안내 참고)
+      if (member.username) {
+        try {
+          await remove(ref(db, `clubRoomScheduler/usernameIndex/${member.username}`));
+        } catch {
+          /* 무시 */
+        }
+        try {
+          await remove(ref(db, `clubRoomScheduler/resetVerify/${member.username}`));
+        } catch {
+          /* 무시 */
+        }
+      }
+      if (isSelf) {
+        await onLogout();
+      }
+    },
+    [onLogout, removeAllReservationsForUid]
+  );
+
+  // 휴면 토글: users/{uid}/dormant 값을 반전. 휴면 처리(false→true) 시 예약 내역도 함께 삭제.
+  const toggleDormant = useCallback(
+    async (member) => {
+      const becomingDormant = !member.dormant;
+      await update(ref(db, `clubRoomScheduler/users/${member.uid}`), {
+        dormant: becomingDormant,
+      });
+      if (becomingDormant) {
+        await removeAllReservationsForUid(member.uid);
+      }
+    },
+    [removeAllReservationsForUid]
+  );
+
+  // 내 프로필 수정 (이름·학년·악기, 알림 설정 등) — 본인 노드만 쓰므로 규칙 변경 불필요
+  const updateMyProfile = useCallback(async (data) => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    await update(ref(db, `clubRoomScheduler/users/${uid}`), data);
+  }, []);
+
+  // 선택된 인원 일괄 진급: 본과4학년(마지막 학년)은 진급 대상이면 자동으로 휴면 처리
+  const bulkPromote = useCallback(
+    async (uids) => {
+      const updates = {};
+      const verifyUpdates = {};
+      const graduatingUids = []; // 최고 학년 졸업(자동 휴면) 대상 — 예약도 함께 삭제
+      uids.forEach((uid) => {
+        const u = users?.[uid];
+        if (!u || u.dormant) return;
+        const idx = GRADES.indexOf(u.grade);
+        if (idx === -1) return;
+        if (idx === GRADES.length - 1) {
+          updates[`${uid}/dormant`] = true; // 최고 학년 진급 대상 → 졸업 처리(휴면)
+          graduatingUids.push(uid);
+        } else {
+          const newGrade = GRADES[idx + 1];
+          updates[`${uid}/grade`] = newGrade;
+          if (u.username) verifyUpdates[`${u.username}/grade`] = newGrade;
+        }
+      });
+      if (Object.keys(updates).length === 0) return;
+      await update(ref(db, "clubRoomScheduler/users"), updates);
+      if (Object.keys(verifyUpdates).length > 0) {
+        try {
+          await update(ref(db, "clubRoomScheduler/resetVerify"), verifyUpdates);
+        } catch {
+          /* 본인확인 색인 동기화 실패는 무시(다음 로그인 때 자동 복구됨) */
+        }
+      }
+      for (const uid of graduatingUids) {
+        await removeAllReservationsForUid(uid);
+      }
+    },
+    [users, removeAllReservationsForUid]
+  );
+
+  // 개별 회원의 학년·악기를 관리자가 직접 수정
+  const updateMemberFields = useCallback(
+    async (uid, fields) => {
+      await update(ref(db, `clubRoomScheduler/users/${uid}`), fields);
+      const username = users?.[uid]?.username;
+      if (username) {
+        const verifyPatch = {};
+        if (fields.grade !== undefined) verifyPatch.grade = fields.grade;
+        if (fields.instrument !== undefined) verifyPatch.instrument = fields.instrument;
+        if (Object.keys(verifyPatch).length > 0) {
+          try {
+            await update(ref(db, `clubRoomScheduler/resetVerify/${username}`), verifyPatch);
+          } catch {
+            /* 무시 */
+          }
+        }
+      }
+    },
+    [users]
+  );
+
+  // 선택한 특정 회원들의 악기를 한 번에 변경
+  const bulkSetInstrument = useCallback(
+    async (uids, instrument) => {
+      const updates = {};
+      const verifyUpdates = {};
+      uids.forEach((uid) => {
+        updates[`${uid}/instrument`] = instrument;
+        const username = users?.[uid]?.username;
+        if (username) verifyUpdates[`${username}/instrument`] = instrument;
+      });
+      if (Object.keys(updates).length === 0) return;
+      await update(ref(db, "clubRoomScheduler/users"), updates);
+      if (Object.keys(verifyUpdates).length > 0) {
+        try {
+          await update(ref(db, "clubRoomScheduler/resetVerify"), verifyUpdates);
+        } catch {
+          /* 무시 */
+        }
+      }
+    },
+    [users]
+  );
+
   // 헤더: 화면별 제목과 뒤로가기 동작
   const HEADER = {
     home: { title: null, back: null },
@@ -1543,14 +5238,17 @@ function HomeShell({ nickname, onLogout }) {
     slots: { title: formatHeaderDate(selectedDate), back: "pickDay" },
     mine: { title: "예약 확인", back: "home" },
     calendar: { title: "캘린더", back: "home" },
+    admin: { title: "관리자 페이지", back: "home" },
     noti: { title: "알림", back: "home" },
     profile: { title: "내 정보", back: "home" },
+    password: { title: "비밀번호 변경", back: "profile" },
+    deleteAccount: { title: "계정 삭제", back: "profile" },
   }[nav];
 
   return (
     <div className="flex flex-col h-full bg-slate-50">
       {/* 헤더 */}
-      <header className="shrink-0 px-4 pt-5 pb-3 bg-white border-b border-slate-100">
+      <header className="shrink-0 px-4 pb-3 bg-white border-b border-slate-100" style={{ paddingTop: "max(1.25rem, env(safe-area-inset-top))" }}>
         <div className="flex items-center gap-2">
           {HEADER.back ? (
             <button
@@ -1562,7 +5260,7 @@ function HomeShell({ nickname, onLogout }) {
             </button>
           ) : (
             <div className="w-7 h-9 flex items-center pl-1">
-              <DoorOpen size={20} className="text-indigo-600" />
+              <img src="/logo-mark.png" alt="" className="w-6 h-6 object-contain" />
             </div>
           )}
           <h1 className="text-lg font-black text-slate-800 flex-1">
@@ -1580,17 +5278,29 @@ function HomeShell({ nickname, onLogout }) {
         {nav === "home" && (
           <MenuScreen
             nickname={nickname}
-            onReserve={() => setNav("pickDay")}
+            isAdmin={isAdmin}
+            isDormant={isDormant}
+            onReserve={() => {
+              if (isDormant) {
+                alert("휴면 계정은 예약할 수 없어요. 관리자에게 문의해 휴면을 해제해주세요.");
+                return;
+              }
+              setNav("pickDay");
+            }}
             onCheck={() => setNav("mine")}
             onCalendar={() => setNav("calendar")}
             onNoti={() => setNav("noti")}
             onProfile={() => setNav("profile")}
+            onAdmin={() => setNav("admin")}
           />
         )}
         {nav === "pickDay" && (
           <WeekDayPicker
             nickname={nickname}
+            isAdmin={isAdmin}
             reservations={reservations}
+            closures={closures}
+            bookingOpenConfig={bookingOpenConfig}
             onPickDay={(d) => {
               setSelectedDate(d);
               setNav("slots");
@@ -1600,16 +5310,20 @@ function HomeShell({ nickname, onLogout }) {
         {nav === "slots" && (
           <ReserveSlots
             nickname={nickname}
+            isAdmin={isAdmin}
             reservations={reservations}
+            closures={closures}
+            bookingOpenConfig={bookingOpenConfig}
             onReserve={reserve}
             onCancel={cancel}
+            onCancelSeries={cancelSeries}
             date={selectedDate}
             setDate={setSelectedDate}
             onBack={() => setNav("pickDay")}
           />
         )}
         {nav === "mine" && (
-          <MyReservationsTab nickname={nickname} reservations={reservations} onCancel={cancel} />
+          <MyReservationsTab nickname={nickname} reservations={reservations} onCancel={cancel} onCancelSeries={cancelSeries} />
         )}
         {nav === "calendar" && (
           <CalendarView
@@ -1620,8 +5334,61 @@ function HomeShell({ nickname, onLogout }) {
             onDeleteEvent={deleteCalendarEvent}
           />
         )}
-        {nav === "noti" && <NotificationsTab />}
-        {nav === "profile" && <ProfileTab nickname={nickname} onLogout={onLogout} />}
+        {nav === "admin" && (
+          <AdminPage
+            nickname={nickname}
+            users={users}
+            admins={admins}
+            reservations={reservations}
+            resetRequests={resetRequests}
+            closures={closures}
+            supportMessages={supportMessages}
+            bugReports={bugReports}
+            onCancelReservation={cancel}
+            onCancelSeriesReservation={cancelSeries}
+            onGrantAdmin={grantAdmin}
+            onRevokeAdmin={revokeAdmin}
+            onDeleteMember={deleteMember}
+            onToggleDormant={toggleDormant}
+            onBulkPromote={bulkPromote}
+            onBulkSetInstrument={bulkSetInstrument}
+            onUpdateMemberFields={updateMemberFields}
+            onClearResetRequest={clearResetRequest}
+            onClearSupportMessage={clearSupportMessage}
+            onReplySupportMessage={replySupportMessage}
+            onClearBugReport={clearBugReport}
+            onReplyBugReport={replyBugReport}
+            onAddClosure={addClosure}
+            onDeleteClosure={deleteClosure}
+            bookingOpenConfig={bookingOpenConfig}
+            onUpdateBookingOpenConfig={updateBookingOpenConfig}
+          />
+        )}
+        {nav === "noti" && (
+          <NotificationsTab
+            nickname={nickname}
+            reservations={reservations}
+            calendarEvents={calendarEvents}
+            myProfile={myProfile}
+            onGoProfile={() => setNav("profile")}
+          />
+        )}
+        {nav === "profile" && (
+          <ProfileTab
+            nickname={nickname}
+            myProfile={myProfile}
+            onUpdateProfile={updateMyProfile}
+            onLogout={onLogout}
+            onGoPasswordChange={() => setNav("password")}
+            onGoDeleteAccount={() => setNav("deleteAccount")}
+          />
+        )}
+        {nav === "password" && (
+          <PasswordChangeScreen onDone={() => setNav("profile")} />
+        )}
+        {nav === "deleteAccount" && (
+          <AccountDeleteScreen onDelete={selfDeleteAccount} />
+        )}
       </main>
     </div>
   );
@@ -1634,8 +5401,10 @@ export default function App() {
   const [screen, setScreen] = useState("splash");
   const [nickname, setNickname] = useState("");
   const [authReady, setAuthReady] = useState(false);
+  const [forgotUsername, setForgotUsername] = useState(""); // 로그인 화면에서 넘어올 때 입력해둔 아이디
 
-  // 로그인 상태를 Firebase가 관리 → 새로고침해도 세션 유지
+  // 로그인 상태를 Firebase가 관리 → 로그인 화면은 생략하지 않고,
+  // 대신 로그인 화면에서 "정보 기억하기"로 아이디·비밀번호만 자동 입력됨
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setAuthReady(true);
@@ -1660,15 +5429,29 @@ export default function App() {
   };
 
   return (
-    <div className="w-full min-h-screen flex items-center justify-center bg-indigo-950 py-6">
+    <div className="w-full min-h-[100dvh] sm:min-h-screen flex items-center justify-center bg-indigo-950 sm:py-6">
       <style>{`@keyframes slideUp { from { transform: translateY(100%); } to { transform: translateY(0); } }`}</style>
-      {/* 모바일 프레임 (max 430px) */}
+      {/* 모바일: 화면 전체를 꽉 채움 / 데스크톱(sm 이상): 휴대폰 목업처럼 카드로 표시 */}
       <div
-        className="relative bg-slate-50 overflow-hidden shadow-2xl"
-        style={{ width: "100%", maxWidth: 430, height: 820, borderRadius: 28 }}
+        className="relative bg-slate-50 overflow-hidden w-full h-[100dvh] rounded-none shadow-none sm:w-full sm:max-w-[430px] sm:h-[820px] sm:rounded-[28px] sm:shadow-2xl"
       >
         {screen === "splash" && <SplashScreen onNext={() => setScreen("login")} />}
-        {screen === "login" && <LoginScreen onLogin={handleLogin} />}
+        {screen === "login" && (
+          <LoginScreen
+            onLogin={handleLogin}
+            onGoSignup={() => setScreen("signup")}
+            onGoForgotPassword={(typedUsername) => {
+              setForgotUsername(typedUsername);
+              setScreen("forgotPassword");
+            }}
+          />
+        )}
+        {screen === "signup" && (
+          <SignupScreen onSignedUp={handleLogin} onGoLogin={() => setScreen("login")} />
+        )}
+        {screen === "forgotPassword" && (
+          <ForgotPasswordScreen initialUsername={forgotUsername} onGoLogin={() => setScreen("login")} />
+        )}
         {screen === "home" && <HomeShell nickname={nickname} onLogout={handleLogout} />}
       </div>
     </div>

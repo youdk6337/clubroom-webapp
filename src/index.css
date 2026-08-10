@@ -1,1 +1,27 @@
 @import "tailwindcss";
+
+/* iOS PWA에서 화면 전체가 고무줄처럼 튕기는(러버밴드 바운스) 현상 방지.
+   html/body 자체는 스크롤을 아예 못 하게 고정하고,
+   앱 안에서 overflow-y-auto로 지정된 목록 영역들만 스크롤되게 한다. */
+html,
+body {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  position: fixed;
+  -webkit-overflow-scrolling: touch;
+}
+
+#root {
+  height: 100%;
+  width: 100%;
+}
+
+/* 앱 안의 실제 스크롤 영역들(요일 목록, 예약 목록, 회원 명단 등)은
+   자기 영역 안에서만 스크롤되고, 끝까지 당겨도 뒤의 페이지까지 튕기지 않게 함 */
+.overflow-y-auto {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
