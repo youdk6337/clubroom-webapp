@@ -11,11 +11,11 @@ export default defineConfig({
       registerType: "autoUpdate", // 새 배포가 있으면 자동으로 최신 버전으로 갱신
       includeAssets: ["favicon.ico", "apple-touch-icon.png"],
       manifest: {
-        name: "관현악단 동아리방 예약",
-        short_name: "동방예약",
-        description: "관현악단 동아리방을 예약하고 캘린더·회원을 관리하는 앱",
+        name: "동방IN — 관현악단·파르벤 동방 예약/입장 앱",
+        short_name: "동방IN",
+        description: "관현악단·파르벤 동방 예약/입장 앱. 미리 예약하고, 지금 바로 입장해 이용 중임을 알려요.",
         theme_color: "#6366f1",
-        background_color: "#eef2ff",
+        background_color: "#FCF9F5",
         display: "standalone",
         orientation: "portrait",
         start_url: "/",

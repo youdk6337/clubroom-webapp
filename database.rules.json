@@ -1,0 +1,95 @@
+{
+  "rules": {
+    "clubRoomScheduler": {
+      "reservations": {
+        ".read": "auth != null",
+        "$roomId": {
+          "$date": {
+            "$slotId": {
+              ".write": "auth != null && ( (!data.exists() && newData.child('ownerUid').val() === auth.uid) || (data.exists() && data.child('ownerUid').val() === auth.uid) || root.child('clubRoomScheduler').child('admins').child(auth.uid).exists() )",
+              ".validate": "!newData.exists() || newData.hasChildren(['owner','ownerUid','createdAt'])"
+            }
+          }
+        }
+      },
+      "calendarEvents": {
+        ".read": "auth != null",
+        ".write": "auth != null"
+      },
+      "users": {
+        ".read": "auth != null && root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+        "$uid": {
+          ".read": "auth != null && (auth.uid === $uid || root.child('clubRoomScheduler').child('admins').child(auth.uid).exists())",
+          ".write": "auth != null && (auth.uid === $uid || root.child('clubRoomScheduler').child('admins').child(auth.uid).exists())"
+        }
+      },
+      "admins": {
+        ".read": "auth != null && root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+        "$uid": {
+          ".read": "auth != null",
+          ".write": "auth != null && root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()"
+        }
+      },
+      "usernameIndex": {
+        ".read": true,
+        "$username": {
+          ".write": "auth != null && ( (newData.exists() && auth.token.email === newData.val() && (!data.exists() || data.val() === auth.token.email)) || (!newData.exists() && data.exists() && (data.val() === auth.token.email || root.child('clubRoomScheduler').child('admins').child(auth.uid).exists())) )",
+          ".validate": "!newData.exists() || newData.isString()"
+        }
+      },
+      "resetVerify": {
+        ".read": true,
+        "$username": {
+          ".write": "auth != null && ( (newData.exists() && newData.child('uid').val() === auth.uid && (!data.exists() || data.child('uid').val() === auth.uid)) || (!newData.exists() && data.exists() && data.child('uid').val() === auth.uid) || root.child('clubRoomScheduler').child('admins').child(auth.uid).exists() )",
+          ".validate": "!newData.exists() || newData.hasChildren(['uid','nameHash'])"
+        }
+      },
+      "passwordResetRequests": {
+        ".read": "auth != null && root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+        "$username": {
+          ".write": true,
+          ".validate": "newData.hasChildren(['uid','requestedAt'])"
+        }
+      },
+      "roomClosures": {
+        ".read": "auth != null",
+        "$closureId": {
+          ".write": "auth != null && root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+          ".validate": "!newData.exists() || newData.hasChildren(['roomId','startDate','endDate'])"
+        }
+      },
+      "roomPresence": {
+        ".read": "auth != null",
+        "$roomId": {
+          "$uid": {
+            ".write": "auth != null && (auth.uid === $uid || root.child('clubRoomScheduler').child('admins').child(auth.uid).exists())",
+            ".validate": "!newData.exists() || newData.hasChildren(['owner','startAt','endAt'])"
+          }
+        }
+      },
+      "settings": {
+        "bookingOpen": {
+          ".read": "auth != null",
+          ".write": "auth != null && root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+          ".validate": "!newData.exists() || newData.hasChildren(['weekday','hour'])"
+        }
+      },
+      "supportMessages": {
+        ".read": "auth != null && root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+        "$id": {
+          ".read": true,
+          ".write": "!data.exists() || root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+          ".validate": "!newData.exists() || newData.hasChildren(['message','createdAt'])"
+        }
+      },
+      "bugReports": {
+        ".read": "auth != null && root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+        "$id": {
+          ".read": true,
+          ".write": "!data.exists() || root.child('clubRoomScheduler').child('admins').child(auth.uid).exists()",
+          ".validate": "!newData.exists() || newData.hasChildren(['message','createdAt'])"
+        }
+      }
+    }
+  }
+}

@@ -42,10 +42,11 @@ import {
   MessageCircle,
   Bot,
   Send,
+  LogIn,
 } from "lucide-react";
 
 // ============================================================
-// 동아리방 예약 (ClubRoom Scheduler) — 웹앱 뼈대
+// 동방IN (ClubIN) — 관현악단·파르벤 동방 예약/입장 앱
 // ------------------------------------------------------------
 // 화면 흐름: 스플래시 → 로그인(닉네임+PIN) → 홈(하단 탭)
 // 핵심 화면: [예약] 방 선택 + 날짜 이동 + 시간 슬롯 그리드
@@ -56,8 +57,12 @@ import {
 // ============================================================
 
 // ---------- 설정값 ----------
-const APP_NAME = "동아리방 예약";
-const APP_NAME_EN = "CLUBROOM";
+const APP_NAME = "동방IN";
+const APP_NAME_EN = "ClubIN";
+const APP_TAGLINE = "관현악단·파르벤 동방 예약/입장 앱";
+// 앱 기본 바탕색 — 로고 이미지(login-logo.png)의 배경색과 같은 값.
+// 모든 화면의 바탕에 쓰이므로 색을 바꾸려면 여기만 고치면 된다.
+const APP_BG = "#FCF9F5";
 
 // 예약 가능한 방 목록
 const ROOMS = [
@@ -97,13 +102,15 @@ const INSTRUMENTS = ["1Vn", "2Vn", "Va", "Vc", "Cb", "Fl", "Ob", "Cl", "Bsn", "H
 
 // 예약 사유: 단일 선택. 각 사유마다 고유 색을 둬서 요일별 요약 칸에서 구분됨.
 const REASONS = [
-  { id: "practice", label: "악기 연습", dot: "bg-blue-500", chipBg: "bg-blue-100", chipText: "text-blue-700" },
-  { id: "exam", label: "시험 공부", dot: "bg-amber-500", chipBg: "bg-amber-100", chipText: "text-amber-700" },
-  { id: "event", label: "동아리 행사 준비", dot: "bg-violet-500", chipBg: "bg-violet-100", chipText: "text-violet-700" },
+  { id: "lesson", label: "악기 레슨", dot: "bg-blue-500", chipBg: "bg-blue-100", chipText: "text-blue-700" },
+  { id: "study", label: "단체 스터디", dot: "bg-amber-500", chipBg: "bg-amber-100", chipText: "text-amber-700" },
+  { id: "event", label: "동아리 회의·행사 준비", dot: "bg-violet-500", chipBg: "bg-violet-100", chipText: "text-violet-700" },
   { id: "etc", label: "기타", dot: "bg-slate-400", chipBg: "bg-slate-100", chipText: "text-slate-600" },
 ];
 const REASON_MAP = Object.fromEntries(REASONS.map((r) => [r.id, r]));
-const reasonOf = (id) => REASON_MAP[id] || REASONS[3];
+// 사유를 바꾸기 전에 저장된 예약이 전부 "기타"로 뭉개지지 않도록 옛 id를 이어준다.
+const LEGACY_REASON_IDS = { practice: "lesson", exam: "study", meeting: "event" };
+const reasonOf = (id) => REASON_MAP[LEGACY_REASON_IDS[id] || id] || REASON_MAP.etc;
 
 const isValidUsername = (id) => /^[a-zA-Z0-9_]{4,20}$/.test(String(id || "").trim());
 
@@ -341,6 +348,9 @@ const addDays = (date, n) => {
 const formatHeaderDate = (date) =>
   `${date.getMonth() + 1}월 ${date.getDate()}일 (${WEEKDAYS[date.getDay()]})`;
 const isSameDay = (a, b) => toDateKey(a) === toDateKey(b);
+// "2026-08-10" + 14 → 그날 14시의 Date (슬롯이 이미 지났는지 볼 때 씀)
+const slotDateTime = (dateKey, startHour) =>
+  new Date(`${dateKey}T${String(startHour).padStart(2, "0")}:00:00`);
 
 // 알림 탭에서 쓰는 "오늘/내일/N일 후" 상대 날짜 라벨
 const relativeDayLabel = (dateKey) => {
@@ -363,6 +373,76 @@ const findClosure = (closures, roomId, dateKey) => {
   }
   return null;
 };
+// ---------- 동방 입장(현장 이용) ----------
+// 예약 없이 지금 바로 동방을 쓰면서 "내가 여기 있다"고 알리는 기능.
+// 예약과는 별도 노드(roomPresence)에 저장하고, 예약 시작 10분 전에는 자리를 비운다.
+const PRESENCE_HOURS = [1, 2, 3, 4]; // 고를 수 있는 이용 시간(시간 단위)
+const PRESENCE_BUFFER_MIN = 10; // 다음 예약 시작 전에 비워둘 여유 시간(분)
+const ROOM_OPEN_HOUR = SLOTS[0].start; // 09시
+const ROOM_CLOSE_HOUR = SLOTS[SLOTS.length - 1].start + 1; // 22시
+const hhmm = (date) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+
+// 지금 이 방에서 진행 중인 예약 (슬롯은 1시간 단위)
+const currentReservationAt = (reservations, roomId, at) => {
+  const dateKey = toDateKey(at);
+  const bySlot = reservations?.[roomId]?.[dateKey] || {};
+  for (const slot of SLOTS) {
+    const res = bySlot[slot.id];
+    if (!res) continue;
+    const start = slotDateTime(dateKey, slot.start);
+    const end = slotDateTime(dateKey, slot.start + 1);
+    if (at >= start && at < end) return { res, start, end };
+  }
+  return null;
+};
+
+// from 이후 이 방에서 가장 먼저 시작하는 예약 시각 (본인 예약은 비켜줄 필요가 없으므로 제외)
+const nextReservationStart = (reservations, roomId, from, myUsername) => {
+  const dateKey = toDateKey(from);
+  const bySlot = reservations?.[roomId]?.[dateKey] || {};
+  let earliest = null;
+  for (const slot of SLOTS) {
+    const res = bySlot[slot.id];
+    if (!res || res.owner === myUsername) continue;
+    const start = slotDateTime(dateKey, slot.start);
+    if (start > from && (!earliest || start < earliest)) earliest = start;
+  }
+  return earliest;
+};
+
+// 지금 그 방에 있다고 알린 사람들 (이용 시간이 끝난 기록은 걸러냄)
+const activePresenceIn = (presence, roomId, now) =>
+  Object.entries(presence?.[roomId] || {})
+    .map(([uid, p]) => ({ uid, ...p }))
+    .filter((p) => p.endAt && p.endAt > now.getTime())
+    .sort((a, b) => (a.startAt || 0) - (b.startAt || 0));
+
+// 지금 입장하면 언제까지 쓸 수 있는지 판정한다.
+// ok=false면 reason(closed|hours|ongoing|tooSoon)에 막힌 이유가 담긴다.
+// conflictStart가 있으면 그 예약 10분 전(end)까지만 쓸 수 있다는 뜻.
+const planRoomEntry = ({ reservations, closures, roomId, hours, now, myUsername }) => {
+  const dateKey = toDateKey(now);
+  if (findClosure(closures, roomId, dateKey)) return { ok: false, reason: "closed" };
+
+  const openAt = slotDateTime(dateKey, ROOM_OPEN_HOUR);
+  const closeAt = slotDateTime(dateKey, ROOM_CLOSE_HOUR);
+  if (now < openAt || now >= closeAt) return { ok: false, reason: "hours" };
+
+  const ongoing = currentReservationAt(reservations, roomId, now);
+  if (ongoing && ongoing.res.owner !== myUsername) return { ok: false, reason: "ongoing", ongoing };
+
+  // 마감 시간을 넘지 않게 자른 희망 종료 시각
+  const wanted = new Date(Math.min(now.getTime() + hours * 3600000, closeAt.getTime()));
+
+  const conflictStart = nextReservationStart(reservations, roomId, now, myUsername);
+  if (conflictStart && conflictStart < wanted) {
+    const end = new Date(conflictStart.getTime() - PRESENCE_BUFFER_MIN * 60000);
+    if (end <= now) return { ok: false, reason: "tooSoon", conflictStart };
+    return { ok: true, end, conflictStart };
+  }
+  return { ok: true, end: wanted, conflictStart: null };
+};
+
 // 그날 모든 방이 휴관인지 (요일 목록에 뱃지 표시용)
 const isDayFullyClosed = (closures, dateKey) => ROOMS.every((r) => !!findClosure(closures, r.id, dateKey));
 // 그날 일부 방이라도 휴관인지
@@ -436,6 +516,22 @@ const shortenId = (id) => {
   return /^[a-zA-Z][a-zA-Z0-9_]{2,}$/.test(s) ? s.slice(0, 3) : s;
 };
 
+// "예과2학년" → "예2", "본과3학년" → "본3" 같은 학년 축약 표기
+const shortGrade = (grade) => {
+  const m = /^(예과|본과)(\d)학년$/.exec(String(grade || "").trim());
+  return m ? `${m[1][0]}${m[2]}` : "";
+};
+
+// "이름(예2)" 형태의 표시 이름. 이름이 없으면 fallback(보통 아이디)으로.
+const nameWithGrade = (name, grade, fallback = "") => {
+  if (!name) return fallback;
+  const g = shortGrade(grade);
+  return g ? `${name}(${g})` : name;
+};
+
+// 예약 항목의 예약자 표시: 이름 (학년). 이름 정보가 없는 옛 예약은 아이디 그대로.
+const reservationOwnerLabel = (res) => nameWithGrade(res?.ownerName, res?.ownerGrade, res?.owner || "");
+
 // 달력 한 달 그리드: 그 달이 포함된 주 단위로 일요일~토요일 칸을 모두 채움
 function buildMonthGrid(monthDate) {
   const first = new Date(monthDate.getFullYear(), monthDate.getMonth(), 1);
@@ -474,7 +570,7 @@ function SplashScreen({ onNext }) {
   return (
     <div
       className="absolute inset-0 flex flex-col items-center justify-center"
-      style={{ background: "linear-gradient(150deg, #1e1b4b 0%, #312e81 55%, #4c1d95 100%)" }}
+      style={{ background: APP_BG }}
     >
       <div
         className="flex flex-col items-center gap-5 transition-all duration-700"
@@ -483,17 +579,18 @@ function SplashScreen({ onNext }) {
           transform: visible ? "translateY(0)" : "translateY(20px)",
         }}
       >
-        <div className="w-24 h-24 rounded-3xl overflow-hidden shadow-lg shadow-black/30 ring-1 ring-white/20">
+        <div className="w-24 h-24 rounded-3xl overflow-hidden shadow-lg shadow-black/10 ring-1 ring-black/5">
           <img src="/pwa-512x512.png" alt={APP_NAME} className="w-full h-full object-cover" />
         </div>
         <div className="text-center">
-          <h1 className="text-3xl font-black text-white tracking-tight">{APP_NAME}</h1>
-          <p className="text-indigo-300 text-xs mt-2 font-semibold tracking-[0.3em]">{APP_NAME_EN}</p>
+          <h1 className="text-3xl font-black text-slate-800 tracking-tight">{APP_NAME}</h1>
+          <p className="text-slate-500 text-[13px] mt-2 font-semibold">{APP_TAGLINE}</p>
+          <p className="text-slate-400 text-xs mt-2 font-semibold tracking-[0.3em]">{APP_NAME_EN}</p>
         </div>
       </div>
-      <div className="absolute bottom-16 w-36 h-1 rounded-full overflow-hidden bg-white/15">
+      <div className="absolute bottom-16 w-36 h-1 rounded-full overflow-hidden bg-slate-200">
         <div
-          className="h-full rounded-full bg-indigo-400"
+          className="h-full rounded-full bg-indigo-500"
           style={{ width: visible ? "100%" : "0%", transition: "width 1.7s ease-in-out" }}
         />
       </div>
@@ -538,19 +635,22 @@ function LoginScreen({ onLogin, onGoSignup, onGoForgotPassword }) {
 
   return (
     <div
-      className="absolute inset-0 flex flex-col justify-center px-8"
-      style={{ background: "linear-gradient(160deg, #f8faff 0%, #eef2ff 100%)" }}
+      className="absolute inset-0 overflow-y-auto"
+      style={{ background: APP_BG }}
     >
+      {/* 화면이 짧으면 잘리지 않고 스크롤되도록 감싸고, 여유가 있으면 가운데 정렬 */}
+      <div className="min-h-full flex flex-col justify-center px-8 py-6">
       <PwaInstallGuideBanner />
 
-      <div className="flex flex-col items-center gap-3 mb-10">
-        <div className="w-16 h-16 rounded-2xl overflow-hidden shadow-lg">
-          <img src="/pwa-512x512.png" alt={APP_NAME} className="w-full h-full object-cover" />
-        </div>
-        <div className="text-center">
-          <h2 className="text-xl font-bold text-slate-800">{APP_NAME}</h2>
-          <p className="text-sm text-slate-500 mt-1">아이디와 비밀번호로 로그인하세요</p>
-        </div>
+      <div className="flex flex-col items-center mb-8">
+        {/* 로고·앱 이름·부제가 한 장에 들어있는 로그인 화면 전용 이미지.
+            이미지 배경색과 앱 바탕색(APP_BG)이 같아서 테두리 없이 자연스럽게 이어진다 */}
+        <img
+          src="/login-logo.png"
+          alt={`${APP_NAME} — ${APP_TAGLINE}`}
+          className="w-full max-w-[300px] h-auto"
+        />
+        <p className="text-sm text-slate-500 mt-5">아이디와 비밀번호로 로그인하세요</p>
       </div>
 
       <div className="flex flex-col gap-3">
@@ -630,6 +730,7 @@ function LoginScreen({ onLogin, onGoSignup, onGoForgotPassword }) {
           아직 계정이 없으신가요? <span className="underline">회원가입</span>
         </button>
       </div>
+      </div>
 
       <HelpChatWidget />
     </div>
@@ -704,7 +805,7 @@ function SignupScreen({ onSignedUp, onGoLogin }) {
   return (
     <div
       className="absolute inset-0 flex flex-col px-6 pt-6 pb-8 overflow-y-auto"
-      style={{ background: "linear-gradient(160deg, #f8faff 0%, #eef2ff 100%)" }}
+      style={{ background: APP_BG }}
     >
       <button
         onClick={onGoLogin}
@@ -881,7 +982,7 @@ function ForgotPasswordScreen({ initialUsername, onGoLogin }) {
   return (
     <div
       className="absolute inset-0 flex flex-col px-6 pt-6 pb-8 overflow-y-auto"
-      style={{ background: "linear-gradient(160deg, #f8faff 0%, #eef2ff 100%)" }}
+      style={{ background: APP_BG }}
     >
       <button
         onClick={onGoLogin}
@@ -1106,39 +1207,8 @@ function ReserveSlots({ nickname, isAdmin, reservations, closures, bookingOpenCo
 
   return (
     <div className="flex flex-col h-full">
-      {/* 방 선택 — 크고 넓은 2칸 버튼 */}
-      <div className="px-4 pt-4 pb-2 shrink-0">
-        <div className="grid grid-cols-2 gap-2.5" role="tablist" aria-label="동아리방 선택">
-          {ROOMS.map((r) => {
-            const active = r.id === roomId;
-            return (
-              <button
-                key={r.id}
-                role="tab"
-                aria-selected={active}
-                onClick={() => setRoomId(r.id)}
-                className={`flex items-center justify-center gap-2 rounded-2xl py-4 text-base font-black transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 active:scale-[0.99] ${
-                  active
-                    ? "bg-indigo-600 text-white shadow-md shadow-indigo-200"
-                    : "bg-white text-slate-700 ring-1 ring-slate-200"
-                }`}
-              >
-                <span
-                  className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm font-black ${
-                    active ? "bg-white/20 text-white" : "bg-slate-100 text-slate-500"
-                  }`}
-                >
-                  {r.short}
-                </span>
-                {r.name}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
       {/* 날짜 이동 */}
-      <div className="px-4 pb-2 shrink-0">
+      <div className="px-4 pt-4 pb-2 shrink-0">
         <div className="flex items-center justify-between bg-white rounded-2xl px-2 py-2 ring-1 ring-slate-200">
           <button
             onClick={() => canGoPrev && setDate((d) => addDays(d, -1))}
@@ -1173,9 +1243,48 @@ function ReserveSlots({ nickname, isAdmin, reservations, closures, bookingOpenCo
         </div>
       </div>
 
-      {/* 오픈 상태 배너 */}
+      {/* 방 선택 — 크고 넓은 2칸 버튼 */}
       <div className="px-4 pb-2 shrink-0">
-        {weekOpen ? (
+        <div className="grid grid-cols-2 gap-2.5" role="tablist" aria-label="동아리방 선택">
+          {ROOMS.map((r) => {
+            const active = r.id === roomId;
+            return (
+              <button
+                key={r.id}
+                role="tab"
+                aria-selected={active}
+                onClick={() => setRoomId(r.id)}
+                className={`flex items-center justify-center gap-2 rounded-2xl py-4 text-base font-black transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 active:scale-[0.99] ${
+                  active
+                    ? "bg-indigo-600 text-white shadow-md shadow-indigo-200"
+                    : "bg-white text-slate-700 ring-1 ring-slate-200"
+                }`}
+              >
+                <span
+                  className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm font-black ${
+                    active ? "bg-white/20 text-white" : "bg-slate-100 text-slate-500"
+                  }`}
+                >
+                  {r.short}
+                </span>
+                {r.name}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* 오픈 상태 배너 — 고른 방이 휴관이면 휴관 안내가 우선(관리자도 예외 없이 막힘) */}
+      <div className="px-4 pb-2 shrink-0">
+        {closure ? (
+          <div
+            className="flex items-center gap-2.5 rounded-2xl px-4 py-3 bg-rose-50 ring-1 ring-rose-200"
+            role="status"
+          >
+            <Construction size={18} className="text-rose-600 shrink-0" />
+            <p className="text-sm font-bold text-rose-800">이 날은 예약이 제한돼요</p>
+          </div>
+        ) : weekOpen ? (
           <div
             className="flex items-center gap-2.5 rounded-2xl px-4 py-3 bg-emerald-50 ring-1 ring-emerald-200"
             role="status"
@@ -1211,9 +1320,15 @@ function ReserveSlots({ nickname, isAdmin, reservations, closures, bookingOpenCo
             </div>
           </div>
         )}
-        <p className="text-[11px] text-slate-400 mt-1.5 px-1">
-          예약은 {formatOpenRuleLabel(bookingOpenConfig)}에 다음 한 주(월~일)가 함께 열려요.
-        </p>
+        {closure ? (
+          <p className="text-[11px] text-rose-600 mt-1.5 px-1">
+            {closure.reason || "관리자에 의해 휴관 처리됐어요."}
+          </p>
+        ) : (
+          <p className="text-[11px] text-slate-400 mt-1.5 px-1">
+            예약은 {formatOpenRuleLabel(bookingOpenConfig)}에 다음 한 주(월~일)가 함께 열려요.
+          </p>
+        )}
       </div>
 
       {/* 범례 */}
@@ -1258,7 +1373,7 @@ function ReserveSlots({ nickname, isAdmin, reservations, closures, bookingOpenCo
               {
                 available: "예약 가능",
                 mine: "내 예약, 누르면 취소",
-                taken: `예약 마감, ${res?.owner}`,
+                taken: `예약 마감, ${reservationOwnerLabel(res)}`,
                 locked: "오픈 예정",
                 closed: `휴관: ${closure?.reason || ""}`,
                 past: "지난 시간",
@@ -1314,7 +1429,7 @@ function ReserveSlots({ nickname, isAdmin, reservations, closures, bookingOpenCo
                       <span className={`w-2 h-2 rounded-full ${reasonOf(res.reason).dot}`} aria-hidden="true" />
                     )}
                     <span className="text-base leading-none">{res.avatar || "🧑‍💻"}</span>
-                    {res.owner}
+                    {reservationOwnerLabel(res)}
                     {res.recurring && <span className="opacity-70">(정기)</span>}
                   </span>
                 ) : state === "available" ? (
@@ -1334,17 +1449,6 @@ function ReserveSlots({ nickname, isAdmin, reservations, closures, bookingOpenCo
         </div>
       </div>
 
-      {/* 휴관 안내 배너 */}
-      {closure && (
-        <div className="mx-4 mb-3 flex items-start gap-2 bg-rose-50 ring-1 ring-rose-200 rounded-2xl px-4 py-3">
-          <AlertTriangle size={16} className="text-rose-500 shrink-0 mt-0.5" />
-          <div>
-            <p className="text-xs font-bold text-rose-700">이 날은 예약이 제한돼요</p>
-            <p className="text-[11px] text-rose-600 mt-0.5">{closure.reason || "관리자에 의해 휴관 처리됐어요."}</p>
-          </div>
-        </div>
-      )}
-
       {/* 예약 확인 모달 */}
       {pendingSlot && (
         <div
@@ -1354,77 +1458,84 @@ function ReserveSlots({ nickname, isAdmin, reservations, closures, bookingOpenCo
           aria-label="예약 확인"
           onClick={() => setPendingSlot(null)}
         >
+          {/* 작은 화면에서도 예약하기 버튼이 잘리지 않도록
+              제목·본문·버튼을 세로 3단으로 나누고 가운데만 스크롤시킨다 */}
           <div
-            className="w-full bg-white rounded-t-3xl px-6 pt-6 pb-8 animate-[slideUp_.2s_ease]"
+            className="w-full max-h-[96%] flex flex-col bg-white rounded-t-3xl animate-[slideUp_.2s_ease]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-5" />
-            <h3 className="text-lg font-bold text-slate-800">이 시간에 예약할까요?</h3>
-            <div className="mt-4 flex flex-col gap-2 bg-slate-50 rounded-2xl p-4 text-sm">
-              <Row label="동아리방" value={room?.name} />
-              <Row label="날짜" value={formatHeaderDate(date)} />
-              <Row label="시간" value={pendingSlot.label} />
+            <div className="shrink-0 px-6 pt-6 pb-1">
+              <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-5" />
+              <h3 className="text-lg font-bold text-slate-800">이 시간에 예약할까요?</h3>
             </div>
 
-            {/* 예약 사유 (단일 선택) */}
-            <p className="text-xs font-bold text-slate-500 mt-4 mb-2 px-1">예약 사유</p>
-            <div
-              role="radiogroup"
-              aria-label="예약 사유 선택"
-              className="flex flex-col gap-1.5 bg-slate-50 rounded-2xl p-2"
-            >
-              {REASONS.map((r) => {
-                const checked = selectedReason === r.id;
-                return (
-                  <button
-                    key={r.id}
-                    role="radio"
-                    aria-checked={checked}
-                    onClick={() => setSelectedReason(r.id)}
-                    className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
-                      checked ? "bg-white ring-1 ring-indigo-300" : "hover:bg-white/60"
-                    }`}
-                  >
-                    {/* 단일 선택 라디오 동그라미 */}
-                    <span
-                      className={`w-5 h-5 rounded-full shrink-0 flex items-center justify-center ring-1 ${
-                        checked ? "ring-indigo-500" : "ring-slate-300"
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-2">
+              <div className="mt-4 flex flex-col gap-2 bg-slate-50 rounded-2xl p-4 text-sm">
+                <Row label="동아리방" value={room?.name} />
+                <Row label="날짜" value={formatHeaderDate(date)} />
+                <Row label="시간" value={pendingSlot.label} />
+              </div>
+
+              {/* 예약 사유 (단일 선택) */}
+              <p className="text-xs font-bold text-slate-500 mt-4 mb-2 px-1">예약 사유</p>
+              <div
+                role="radiogroup"
+                aria-label="예약 사유 선택"
+                className="flex flex-col gap-1.5 bg-slate-50 rounded-2xl p-2"
+              >
+                {REASONS.map((r) => {
+                  const checked = selectedReason === r.id;
+                  return (
+                    <button
+                      key={r.id}
+                      role="radio"
+                      aria-checked={checked}
+                      onClick={() => setSelectedReason(r.id)}
+                      className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                        checked ? "bg-white ring-1 ring-indigo-300" : "hover:bg-white/60"
                       }`}
                     >
-                      {checked && <span className={`w-2.5 h-2.5 rounded-full ${r.dot}`} />}
-                    </span>
-                    <span className={`w-2 h-2 rounded-full shrink-0 ${r.dot}`} aria-hidden="true" />
-                    <span className={`text-sm font-semibold ${checked ? "text-slate-800" : "text-slate-600"}`}>
-                      {r.label}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                      {/* 단일 선택 라디오 동그라미 */}
+                      <span
+                        className={`w-5 h-5 rounded-full shrink-0 flex items-center justify-center ring-1 ${
+                          checked ? "ring-indigo-500" : "ring-slate-300"
+                        }`}
+                      >
+                        {checked && <span className={`w-2.5 h-2.5 rounded-full ${r.dot}`} />}
+                      </span>
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${r.dot}`} aria-hidden="true" />
+                      <span className={`text-sm font-semibold ${checked ? "text-slate-800" : "text-slate-600"}`}>
+                        {r.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
 
-            {/* 매주 반복 예약 체크박스 */}
-            <button
-              type="button"
-              role="checkbox"
-              aria-checked={recurring}
-              onClick={() => setRecurring((v) => !v)}
-              className={`w-full flex items-center gap-3 rounded-2xl px-3 py-3 mt-3 ring-1 transition ${
-                recurring ? "bg-indigo-50 ring-indigo-300" : "bg-slate-50 ring-slate-200"
-              }`}
-            >
-              <span
-                className={`w-5 h-5 rounded-md shrink-0 flex items-center justify-center ring-1 ${
-                  recurring ? "bg-indigo-600 ring-indigo-600" : "bg-white ring-slate-300"
+              {/* 매주 반복 예약 체크박스 */}
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={recurring}
+                onClick={() => setRecurring((v) => !v)}
+                className={`w-full flex items-center gap-3 rounded-2xl px-3 py-3 mt-3 ring-1 transition ${
+                  recurring ? "bg-indigo-50 ring-indigo-300" : "bg-slate-50 ring-slate-200"
                 }`}
               >
-                {recurring && <Check size={13} className="text-white" />}
-              </span>
-              <span className="text-sm font-semibold text-slate-700 text-left">
-                매 주 이 시간 예약하기
-              </span>
-            </button>
+                <span
+                  className={`w-5 h-5 rounded-md shrink-0 flex items-center justify-center ring-1 ${
+                    recurring ? "bg-indigo-600 ring-indigo-600" : "bg-white ring-slate-300"
+                  }`}
+                >
+                  {recurring && <Check size={13} className="text-white" />}
+                </span>
+                <span className="text-sm font-semibold text-slate-700 text-left">
+                  매 주 이 시간 예약하기
+                </span>
+              </button>
+            </div>
 
-            <div className="mt-5 flex gap-3">
+            <div className="shrink-0 px-6 pt-3 pb-8 border-t border-slate-100 flex gap-3">
               <button
                 onClick={() => setPendingSlot(null)}
                 className="flex-1 py-4 rounded-2xl bg-slate-100 text-slate-700 font-bold text-sm active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
@@ -1495,8 +1606,13 @@ function Row({ label, value }) {
 }
 
 // 하단에서 올라오는 확인창 (예약 취소 등 되돌릴 수 없는 동작 확인용)
-function ConfirmSheet({ open, title, desc, confirmLabel = "확인", onConfirm, onClose }) {
+// tone: danger(기본, 되돌릴 수 없는 동작) | primary(그냥 진행하는 동작)
+function ConfirmSheet({ open, title, desc, confirmLabel = "확인", tone = "danger", onConfirm, onClose }) {
   if (!open) return null;
+  const confirmCls =
+    tone === "primary"
+      ? "bg-indigo-600 shadow-indigo-200 focus-visible:ring-indigo-500"
+      : "bg-rose-600 shadow-rose-200 focus-visible:ring-rose-500";
   return (
     <div
       className="absolute inset-0 z-30 flex items-end justify-center bg-black/40"
@@ -1521,7 +1637,7 @@ function ConfirmSheet({ open, title, desc, confirmLabel = "확인", onConfirm, o
           </button>
           <button
             onClick={onConfirm}
-            className="flex-1 py-4 rounded-2xl bg-rose-600 text-white font-bold text-sm shadow-lg shadow-rose-200 active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2"
+            className={`flex-1 py-4 rounded-2xl text-white font-bold text-sm shadow-lg active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 ${confirmCls}`}
           >
             {confirmLabel}
           </button>
@@ -1539,7 +1655,7 @@ const HELP_FAQ = [
   { q: "예약은 어떻게 하나요?", a: "메뉴에서 '예약하기'를 눌러 요일을 고르고, 방과 시간을 선택한 뒤 사유를 골라 예약하면 돼요. 예약은 매주 정해진 시각에 다음 한 주가 함께 열려요." },
   { q: "예약을 취소하려면?", a: "'예약하기'에서 내 예약(파란 슬롯)을 누르거나, '예약 확인하기'에서 취소 버튼을 누르면 확인창이 뜨고, 확인하면 취소돼요." },
   { q: "매주 반복 예약도 되나요?", a: "예약할 때 '매 주 이 시간 예약하기'를 체크하면 같은 요일·시간으로 4주치가 한 번에 예약돼요." },
-  { q: "캘린더는 어떻게 쓰나요?", a: "메뉴의 '캘린더 보기'에서 행사(보라)·시험(주황)·예약(초록)을 색으로 구분해 볼 수 있어요. 날짜를 누르면 그날 일정이 팝업으로 뜨고, '수정하기'로 행사·시험을 추가·수정할 수 있어요(예약은 예약 화면에서만 변경 가능)." },
+  { q: "캘린더는 어떻게 쓰나요?", a: "메뉴의 '캘린더 보기'에서 행사(초록)·시험(청록)·예약(빨강)을 색으로 구분해 볼 수 있어요. 날짜를 누르면 그날 일정이 팝업으로 뜨고, '수정하기'로 행사·시험을 추가·수정할 수 있어요(예약은 예약 화면에서만 변경 가능)." },
   { q: "알림 탭은 뭔가요?", a: "오늘부터 예정된 내 예약과 앞으로 2주 안의 행사·시험을 모아 보여줘요. 실제 휴대폰 푸시 알림은 아직 지원하지 않고, 앱 안에서 확인하는 알림 목록이에요." },
   { q: "내 정보에서는 뭘 할 수 있나요?", a: "프로필 수정(아이디·학년·악기 변경, 이름은 고정), 비밀번호 변경, 알림 수신 여부 설정, 계정 삭제, 로그아웃을 할 수 있어요." },
   { q: "비밀번호를 잊어버렸어요", a: "로그인을 2번 틀리면 '비밀번호를 잊어버리셨나요?' 링크가 나타나요. 아이디와 본인 정보(이름·학년·악기)를 확인하면 관리자에게 재설정 요청이 접수돼요." },
@@ -1870,14 +1986,197 @@ function HelpChatWidget({ nickname }) {
   );
 }
 
+const mdShort = (dateKey) => `${dateKey.slice(5, 7).replace(/^0/, "")}월 ${dateKey.slice(8, 10).replace(/^0/, "")}일`;
+
+// ============================================================
+// 내 예약 수정 시트 — 같은 날짜 안에서 동아리방·시간·사유를 바꾼다.
+// 날짜 자체를 옮기는 건 예약 오픈 규칙과 얽히므로 취소 후 다시 예약하도록 안내한다.
+// 정기예약은 아직 지나지 않은 날짜 전체에 한꺼번에 적용된다.
+// ============================================================
+function EditReservationSheet({ group, reservations, closures, saving, onSave, onClose }) {
+  const editDates = group.editDates;
+  const origin = editDates[0];
+  const [roomId, setRoomId] = useState(origin.roomId);
+  const [slotId, setSlotId] = useState(origin.slotId);
+  const [reason, setReason] = useState(group.reason);
+  const now = useMemo(() => new Date(), []);
+
+  // 이 그룹이 이미 쓰고 있는 자리는 충돌로 보지 않는다(제자리에 그대로 두는 경우)
+  const ownSpots = useMemo(
+    () => new Set(editDates.map((d) => `${d.roomId}|${d.dateKey}|${d.slotId}`)),
+    [editDates]
+  );
+
+  // 고른 방 기준으로 시간별 상태를 판정. 그룹의 모든 날짜에서 쓸 수 있어야 선택 가능.
+  const slotBlockReason = useMemo(() => {
+    const out = {};
+    SLOTS.forEach((slot) => {
+      let blocked = null;
+      for (const d of editDates) {
+        if (findClosure(closures, roomId, d.dateKey)) {
+          blocked = "휴관";
+          break;
+        }
+        if (slotDateTime(d.dateKey, slot.start) <= now) {
+          blocked = "지난 시간";
+          break;
+        }
+        if (!ownSpots.has(`${roomId}|${d.dateKey}|${slot.id}`) && reservations?.[roomId]?.[d.dateKey]?.[slot.id]) {
+          blocked = "예약 마감";
+          break;
+        }
+      }
+      out[slot.id] = blocked;
+    });
+    return out;
+  }, [roomId, editDates, closures, reservations, ownSpots, now]);
+
+  const changed = roomId !== origin.roomId || slotId !== origin.slotId || reason !== group.reason;
+  const canSave = changed && !slotBlockReason[slotId] && !saving;
+
+  return (
+    <div
+      className="absolute inset-0 z-30 flex items-end justify-center bg-black/40"
+      role="dialog"
+      aria-modal="true"
+      aria-label="예약 수정"
+      onClick={onClose}
+    >
+      {/* 화면보다 내용이 길어도 제목과 저장 버튼은 항상 보이도록
+          제목·본문·버튼을 세로 3단으로 나누고 가운데만 스크롤시킨다 */}
+      <div
+        className="w-full max-h-[96%] flex flex-col bg-white rounded-t-3xl animate-[slideUp_.2s_ease]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 고정 제목 */}
+        <div className="shrink-0 px-6 pt-6 pb-3">
+          <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-5" />
+          <h3 className="text-lg font-bold text-slate-800">예약 수정</h3>
+          <p className="text-sm text-slate-500 mt-1">
+            {group.recurring
+              ? `정기예약 · 남은 ${editDates.length}일에 함께 적용돼요`
+              : `${mdShort(origin.dateKey)} 예약을 바꿔요`}
+          </p>
+        </div>
+
+        {/* 스크롤되는 본문 */}
+        <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-2">
+          {/* 동아리방 */}
+          <p className="text-xs font-bold text-slate-500 mt-2 mb-2 px-1">동아리방</p>
+          <div className="grid grid-cols-2 gap-2.5" role="tablist" aria-label="동아리방 선택">
+            {ROOMS.map((r) => {
+              const active = r.id === roomId;
+              return (
+                <button
+                  key={r.id}
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setRoomId(r.id)}
+                  className={`flex items-center justify-center gap-2 rounded-2xl py-3.5 text-sm font-black transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 active:scale-[0.99] ${
+                    active ? "bg-indigo-600 text-white shadow-md shadow-indigo-200" : "bg-slate-50 text-slate-700 ring-1 ring-slate-200"
+                  }`}
+                >
+                  {r.name}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 시간 */}
+          <p className="text-xs font-bold text-slate-500 mt-4 mb-2 px-1">시간</p>
+          {/* 안쪽에 또 스크롤을 만들면 시트 스크롤과 엉키므로 전체를 한 번에 펼친다 */}
+          <div className="grid grid-cols-3 gap-1.5 bg-slate-50 rounded-2xl p-2">
+            {SLOTS.map((slot) => {
+              const blocked = slotBlockReason[slot.id];
+              const active = slot.id === slotId;
+              return (
+                <button
+                  key={slot.id}
+                  onClick={() => !blocked && setSlotId(slot.id)}
+                  disabled={!!blocked}
+                  aria-pressed={active}
+                  className={`flex flex-col items-start rounded-xl px-3 py-2 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                    active
+                      ? "bg-indigo-600 text-white"
+                      : blocked
+                      ? "bg-slate-100 text-slate-300"
+                      : "bg-white text-slate-700 ring-1 ring-slate-200 hover:ring-indigo-300"
+                  }`}
+                >
+                  <span className="text-[13px] font-bold">{String(slot.start).padStart(2, "0")}:00</span>
+                  {blocked && !active && <span className="text-[10px] font-semibold">{blocked}</span>}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 예약 사유 */}
+          <p className="text-xs font-bold text-slate-500 mt-4 mb-2 px-1">예약 사유</p>
+          <div role="radiogroup" aria-label="예약 사유 선택" className="flex flex-col gap-1.5 bg-slate-50 rounded-2xl p-2">
+            {REASONS.map((r) => {
+              const checked = reason === r.id;
+              return (
+                <button
+                  key={r.id}
+                  role="radio"
+                  aria-checked={checked}
+                  onClick={() => setReason(r.id)}
+                  className={`flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                    checked ? "bg-white ring-1 ring-indigo-300" : "hover:bg-white/60"
+                  }`}
+                >
+                  <span
+                    className={`w-5 h-5 rounded-full shrink-0 flex items-center justify-center ring-1 ${
+                      checked ? "ring-indigo-500" : "ring-slate-300"
+                    }`}
+                  >
+                    {checked && <span className={`w-2.5 h-2.5 rounded-full ${r.dot}`} />}
+                  </span>
+                  <span className={`w-2 h-2 rounded-full shrink-0 ${r.dot}`} aria-hidden="true" />
+                  <span className={`text-sm font-semibold ${checked ? "text-slate-800" : "text-slate-600"}`}>{r.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <p className="text-[11px] text-slate-400 mt-3 px-1 leading-relaxed">
+            날짜를 옮기고 싶다면 이 예약을 취소하고 예약하기에서 새로 잡아주세요.
+          </p>
+        </div>
+
+        {/* 고정 버튼 */}
+        <div className="shrink-0 px-6 pt-3 pb-8 border-t border-slate-100 flex gap-3">
+          <button
+            onClick={onClose}
+            className="flex-1 py-4 rounded-2xl bg-slate-100 text-slate-700 font-bold text-sm active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+          >
+            닫기
+          </button>
+          <button
+            onClick={() => onSave({ roomId, slotId, reason })}
+            disabled={!canSave}
+            className={`flex-1 py-4 rounded-2xl font-bold text-sm transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+              canSave ? "bg-indigo-600 text-white shadow-lg shadow-indigo-200 active:scale-[0.98]" : "bg-slate-200 text-slate-400"
+            }`}
+          >
+            {saving ? "저장 중…" : "저장하기"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ============================================================
 // [탭 2] 내 예약 — 내가 잡은 예약 모아보기
 // ============================================================
-function MyReservationsTab({ nickname, reservations, onCancel, onCancelSeries }) {
+function MyReservationsTab({ nickname, reservations, closures, onReserve, onCancel, onCancelSeries, onUpdateReason }) {
   const [pendingCancel, setPendingCancel] = useState(null); // 단일(비정기) 예약 취소 확인용
   const [groupSheet, setGroupSheet] = useState(null); // 정기예약 관리 시트 대상
   const [pendingDateCancel, setPendingDateCancel] = useState(null); // 그룹 내 특정 날짜만 취소 확인용
   const [pendingSeriesCancel, setPendingSeriesCancel] = useState(null); // 그룹 전체 취소 확인용
+  const [editSheet, setEditSheet] = useState(null); // 수정 시트 대상 그룹
+  const [savingEdit, setSavingEdit] = useState(false);
 
   // reservations 트리를 평탄화한 뒤, 정기예약(seriesId 공유)은 하나로 묶음
   const groups = useMemo(() => {
@@ -1888,7 +2187,14 @@ function MyReservationsTab({ nickname, reservations, onCancel, onCancelSeries })
           if (res.owner !== nickname) return;
           const room = ROOMS.find((r) => r.id === roomId);
           const slot = SLOTS.find((s) => s.id === slotId);
-          const dateItem = { roomId, dateKey, slotId, roomName: room?.name, slotLabel: slot?.label };
+          const dateItem = {
+            roomId,
+            dateKey,
+            slotId,
+            roomName: room?.name,
+            slotLabel: slot?.label,
+            reason: res.reason || "etc",
+          };
           const recurring = !!res.recurring && !!res.seriesId;
           const key = recurring ? `series-${res.seriesId}` : `single-${roomId}-${dateKey}-${slotId}`;
           if (!map.has(key)) {
@@ -1906,11 +2212,52 @@ function MyReservationsTab({ nickname, reservations, onCancel, onCancelSeries })
       });
     });
     const list = Array.from(map.values());
-    list.forEach((g) => g.dates.sort((a, b) => a.dateKey.localeCompare(b.dateKey)));
+    const now = new Date();
+    list.forEach((g) => {
+      g.dates.sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+      // 아직 지나지 않은 날짜만 수정 대상 (지난 예약은 옮길 의미가 없음)
+      g.editDates = g.dates.filter((d) => {
+        const slot = SLOTS.find((s) => s.id === d.slotId);
+        return slot && slotDateTime(d.dateKey, slot.start) > now;
+      });
+      // 카드에는 앞으로 다가올 날짜의 방·시간을 보여준다 (없으면 첫 날짜)
+      const head = g.editDates[0] || g.dates[0];
+      g.roomName = head.roomName;
+      g.slotLabel = head.slotLabel;
+      g.reason = head.reason;
+    });
     return list.sort((a, b) => (a.dates[0]?.dateKey || "").localeCompare(b.dates[0]?.dateKey || ""));
   }, [reservations, nickname]);
 
-  const mdShort = (dateKey) => `${dateKey.slice(5, 7).replace(/^0/, "")}월 ${dateKey.slice(8, 10).replace(/^0/, "")}일`;
+  // 수정 저장: 자리를 옮길 때는 새 자리를 먼저 잡고(트랜잭션) 성공한 뒤에 원래 자리를 지운다.
+  // 도중에 한 곳이라도 실패하면 새로 잡은 것들을 되돌려 예약이 사라지지 않게 한다.
+  const applyEdit = async ({ roomId, slotId, reason }) => {
+    const g = editSheet;
+    if (!g) return;
+    setSavingEdit(true);
+    try {
+      const extra = g.recurring && g.seriesId ? { recurring: true, seriesId: g.seriesId } : {};
+      const moves = g.editDates.filter((d) => d.roomId !== roomId || d.slotId !== slotId);
+      const stays = g.editDates.filter((d) => d.roomId === roomId && d.slotId === slotId);
+      const created = [];
+      for (const d of moves) {
+        const result = await onReserve(roomId, d.dateKey, slotId, reason, extra, { silent: true });
+        if (!result?.committed) {
+          for (const c of created) await onCancel(roomId, c.dateKey, slotId);
+          alert("방금 다른 분이 그 자리를 예약했어요. 다른 방이나 시간을 골라주세요.");
+          return;
+        }
+        created.push(d);
+      }
+      for (const d of moves) await onCancel(d.roomId, d.dateKey, d.slotId);
+      if (reason !== g.reason) {
+        for (const d of stays) await onUpdateReason(d.roomId, d.dateKey, d.slotId, reason);
+      }
+      setEditSheet(null);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   if (groups.length === 0) {
     return (
@@ -1935,6 +2282,13 @@ function MyReservationsTab({ nickname, reservations, onCancel, onCancelSeries })
                     정기 · {g.dates.length}주
                   </span>
                 )}
+                <span
+                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${reasonOf(g.reason).chipBg} ${
+                    reasonOf(g.reason).chipText
+                  }`}
+                >
+                  {reasonOf(g.reason).label}
+                </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
                 {g.recurring
@@ -1942,15 +2296,39 @@ function MyReservationsTab({ nickname, reservations, onCancel, onCancelSeries })
                   : `${mdShort(g.dates[0].dateKey)} · ${g.slotLabel}`}
               </p>
             </div>
-            <button
-              onClick={() => (g.recurring ? setGroupSheet(g) : setPendingCancel(g.dates[0]))}
-              className="flex items-center gap-1 text-xs font-bold text-rose-500 bg-rose-50 px-3 py-2 rounded-xl active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 shrink-0"
-            >
-              <Trash2 size={13} /> 취소
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* 아직 지나지 않은 예약만 수정할 수 있음 */}
+              {g.editDates.length > 0 && (
+                <button
+                  onClick={() => setEditSheet(g)}
+                  className="flex items-center gap-1 text-xs font-bold text-indigo-600 bg-indigo-50 px-3 py-2 rounded-xl active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+                >
+                  <Pencil size={13} /> 수정
+                </button>
+              )}
+              <button
+                onClick={() => (g.recurring ? setGroupSheet(g) : setPendingCancel(g.dates[0]))}
+                className="flex items-center gap-1 text-xs font-bold text-rose-500 bg-rose-50 px-3 py-2 rounded-xl active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+              >
+                <Trash2 size={13} /> 취소
+              </button>
+            </div>
           </div>
         ))}
       </div>
+
+      {/* 예약 수정 시트 */}
+      {editSheet && (
+        <EditReservationSheet
+          key={editSheet.key}
+          group={editSheet}
+          reservations={reservations}
+          closures={closures}
+          saving={savingEdit}
+          onSave={applyEdit}
+          onClose={() => !savingEdit && setEditSheet(null)}
+        />
+      )}
 
       {/* 단일(비정기) 예약 취소 확인 */}
       <ConfirmSheet
@@ -2711,22 +3089,330 @@ function EmptyState({ icon, title, desc }) {
 }
 
 // ============================================================
+// 동방 입장 시트 — 예약 없이 지금 바로 동방을 쓰면서 내가 있다고 알린다.
+// 방을 고르고 몇 시간 있을지 고르면 입장 시각부터 그 시간만큼 기록된다.
+// 그 사이에 남의 예약이 있으면 팝업으로 알리고 예약 10분 전까지만 이용하게 한다.
+// ============================================================
+function RoomEntrySheet({ nickname, presence, reservations, closures, myPresence, now, onEnter, onLeave, onClose }) {
+  const [roomId, setRoomId] = useState(myPresence?.roomId || ROOMS[0].id);
+  const [hours, setHours] = useState(2);
+  const [conflict, setConflict] = useState(null); // 예약과 겹칠 때 띄우는 확인창 정보
+  const [busy, setBusy] = useState(false);
+
+  const room = ROOMS.find((r) => r.id === roomId);
+  const plan = useMemo(
+    () => planRoomEntry({ reservations, closures, roomId, hours, now, myUsername: nickname }),
+    [reservations, closures, roomId, hours, now, nickname]
+  );
+
+  // 막힌 이유를 사람이 읽을 수 있는 안내문으로
+  const blockedMessage = () => {
+    if (plan.ok) return null;
+    if (plan.reason === "closed") return "지금 이 방은 휴관 중이라 이용할 수 없어요.";
+    if (plan.reason === "hours") return `동방은 ${ROOM_OPEN_HOUR}시부터 ${ROOM_CLOSE_HOUR}시까지 이용할 수 있어요.`;
+    if (plan.reason === "ongoing")
+      return `지금은 ${reservationOwnerLabel(plan.ongoing.res)}님이 예약한 시간이에요 (${hhmm(plan.ongoing.start)}~${hhmm(
+        plan.ongoing.end
+      )}).`;
+    if (plan.reason === "tooSoon")
+      return `${hhmm(plan.conflictStart)}에 예약이 있어요. 예약 ${PRESENCE_BUFFER_MIN}분 전부터는 자리를 비워둬야 해서 지금은 입장할 수 없어요.`;
+    return "지금은 입장할 수 없어요.";
+  };
+
+  const submit = async () => {
+    if (!plan.ok || busy) return;
+    // 예약과 겹치면 바로 입장시키지 않고 먼저 알린다
+    if (plan.conflictStart) {
+      setConflict({ start: plan.conflictStart, end: plan.end });
+      return;
+    }
+    setBusy(true);
+    try {
+      await onEnter(roomId, plan.end);
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmLimitedEntry = async () => {
+    if (!conflict || busy) return;
+    setBusy(true);
+    try {
+      await onEnter(roomId, conflict.end);
+      setConflict(null);
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="absolute inset-0 z-30 flex items-end justify-center bg-black/40"
+      role="dialog"
+      aria-modal="true"
+      aria-label="동방 입장하기"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-h-[96%] flex flex-col bg-white rounded-t-3xl animate-[slideUp_.2s_ease]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="shrink-0 px-6 pt-6 pb-1">
+          <div className="w-10 h-1 bg-slate-200 rounded-full mx-auto mb-5" />
+          <h3 className="text-lg font-bold text-slate-800">동방 입장하기</h3>
+          <p className="text-sm text-slate-500 mt-1">지금 {hhmm(now)}부터 이용해요</p>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-2">
+          {/* 지금 내가 이용 중이면 상태와 퇴실 버튼 */}
+          {myPresence && (
+            <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl bg-emerald-50 ring-1 ring-emerald-200 px-4 py-3">
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-emerald-800">
+                  {ROOMS.find((r) => r.id === myPresence.roomId)?.name} 이용 중
+                </p>
+                <p className="text-xs text-emerald-700 mt-0.5">{hhmm(new Date(myPresence.endAt))}까지</p>
+              </div>
+              <button
+                onClick={onLeave}
+                className="shrink-0 text-xs font-bold text-emerald-700 bg-white ring-1 ring-emerald-200 px-3 py-2 rounded-xl active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              >
+                퇴실하기
+              </button>
+            </div>
+          )}
+
+          {/* 방 선택 — 각 방이 지금 어떤 상태인지 함께 보여준다 */}
+          <p className="text-xs font-bold text-slate-500 mt-4 mb-2 px-1">동아리방</p>
+          <div className="flex flex-col gap-2" role="tablist" aria-label="동아리방 선택">
+            {ROOMS.map((r) => {
+              const active = r.id === roomId;
+              const here = activePresenceIn(presence, r.id, now);
+              const ongoing = currentReservationAt(reservations, r.id, now);
+              const closed = !!findClosure(closures, r.id, toDateKey(now));
+              const status = closed
+                ? "휴관 중"
+                : ongoing
+                ? `예약 중 · ${hhmm(ongoing.end)}까지`
+                : here.length > 0
+                ? `${here.length}명 이용 중`
+                : "비어 있어요";
+              return (
+                <button
+                  key={r.id}
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setRoomId(r.id)}
+                  className={`flex items-center justify-between gap-3 rounded-2xl px-4 py-3.5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 active:scale-[0.99] ${
+                    active ? "bg-indigo-600 text-white shadow-md shadow-indigo-200" : "bg-slate-50 text-slate-700 ring-1 ring-slate-200"
+                  }`}
+                >
+                  <span className="text-sm font-black">{r.name}</span>
+                  <span className={`text-[11px] font-bold ${active ? "text-indigo-100" : "text-slate-400"}`}>{status}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 그 방에 지금 있는 사람들 */}
+          {activePresenceIn(presence, roomId, now).length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {activePresenceIn(presence, roomId, now).map((p) => (
+                <span
+                  key={p.uid}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 text-emerald-700 px-2 py-1 text-[11px] font-semibold"
+                >
+                  {nameWithGrade(p.name, p.grade, p.owner)} · {hhmm(new Date(p.endAt))}까지
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* 이용 시간 */}
+          <p className="text-xs font-bold text-slate-500 mt-4 mb-2 px-1">얼마나 있을 건가요?</p>
+          <div className="grid grid-cols-4 gap-1.5 bg-slate-50 rounded-2xl p-2">
+            {PRESENCE_HOURS.map((h) => {
+              const active = h === hours;
+              const preview = planRoomEntry({ reservations, closures, roomId, hours: h, now, myUsername: nickname });
+              return (
+                <button
+                  key={h}
+                  onClick={() => setHours(h)}
+                  aria-pressed={active}
+                  className={`flex flex-col items-center rounded-xl px-2 py-2.5 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+                    active ? "bg-indigo-600 text-white" : "bg-white text-slate-700 ring-1 ring-slate-200"
+                  }`}
+                >
+                  <span className="text-[13px] font-bold">{h}시간</span>
+                  <span className={`text-[10px] font-semibold ${active ? "text-indigo-100" : "text-slate-400"}`}>
+                    {preview.ok ? `~${hhmm(preview.end)}` : "–"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 안내 / 막힌 이유 */}
+          {plan.ok ? (
+            <div className="mt-3 flex items-start gap-2 rounded-2xl bg-slate-50 px-4 py-3">
+              <Clock size={15} className="text-slate-400 shrink-0 mt-0.5" />
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {room?.name}을(를) <span className="font-bold text-slate-800">{hhmm(now)} ~ {hhmm(plan.end)}</span> 이용한다고
+                알려요. 다른 회원에게도 이 시간이 보여요.
+              </p>
+            </div>
+          ) : (
+            <div className="mt-3 flex items-start gap-2 rounded-2xl bg-rose-50 ring-1 ring-rose-200 px-4 py-3">
+              <AlertTriangle size={15} className="text-rose-500 shrink-0 mt-0.5" />
+              <p className="text-xs text-rose-700 leading-relaxed">{blockedMessage()}</p>
+            </div>
+          )}
+
+          <p className="text-[11px] text-slate-400 mt-3 px-1 leading-relaxed">
+            입장 기록은 예약이 아니에요. 미리 자리를 맡아두려면 예약하기를 이용해주세요.
+            예약이 잡힌 시간은 {PRESENCE_BUFFER_MIN}분 전까지만 쓸 수 있어요.
+          </p>
+        </div>
+
+        <div className="shrink-0 px-6 pt-3 pb-8 border-t border-slate-100 flex gap-3">
+          <button
+            onClick={onClose}
+            className="flex-1 py-4 rounded-2xl bg-slate-100 text-slate-700 font-bold text-sm active:scale-[0.98] focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+          >
+            닫기
+          </button>
+          <button
+            onClick={submit}
+            disabled={!plan.ok || busy}
+            className={`flex-1 py-4 rounded-2xl font-bold text-sm transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 ${
+              plan.ok && !busy
+                ? "bg-indigo-600 text-white shadow-lg shadow-indigo-200 active:scale-[0.98]"
+                : "bg-slate-200 text-slate-400"
+            }`}
+          >
+            {busy ? "기록 중…" : myPresence ? "이용 시간 바꾸기" : "입장하기"}
+          </button>
+        </div>
+      </div>
+
+      {/* 예약과 겹칠 때: 알리고, 10분 전까지만 쓰도록 안내 */}
+      <ConfirmSheet
+        open={!!conflict}
+        title="이미 예약된 내역이 있어요"
+        desc={
+          conflict
+            ? `${room?.name}은(는) ${hhmm(conflict.start)}에 예약이 있어요. 예약 ${PRESENCE_BUFFER_MIN}분 전인 ${hhmm(
+                conflict.end
+              )}까지 이용할 수 있어요.`
+            : ""
+        }
+        confirmLabel={conflict ? `${hhmm(conflict.end)}까지 이용하기` : ""}
+        tone="primary"
+        onConfirm={confirmLimitedEntry}
+        onClose={() => setConflict(null)}
+      />
+    </div>
+  );
+}
+
+// ============================================================
 // 로그인 후 첫 화면: 메뉴 (예약하기 / 예약 확인하기)
 // ============================================================
-function MenuScreen({ nickname, isAdmin, isDormant, onReserve, onCheck, onCalendar, onNoti, onProfile, onAdmin }) {
+function MenuScreen({
+  nickname,
+  myProfile,
+  isAdmin,
+  isDormant,
+  presence,
+  reservations,
+  closures,
+  onEnterRoom,
+  onLeaveRoom,
+  onReserve,
+  onCheck,
+  onCalendar,
+  onNoti,
+  onProfile,
+  onAdmin,
+}) {
+  const [entrySheet, setEntrySheet] = useState(false);
+  // 1분마다 갱신 — "몇 시까지" 표시와 이용 종료가 저절로 반영되게
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 60000);
+    return () => clearInterval(id);
+  }, []);
+
+  // 내가 지금 어느 방에 있다고 알려둔 상태인지
+  const myPresence = useMemo(
+    () =>
+      ROOMS.map((r) => {
+        const mine = activePresenceIn(presence, r.id, now).find((p) => p.owner === nickname);
+        return mine ? { ...mine, roomId: r.id } : null;
+      }).find(Boolean) || null,
+    [presence, now, nickname]
+  );
+
+  // 버튼 아래에 붙일 한 줄 요약 (지금 각 방에 몇 명 있는지)
+  const occupancySummary = useMemo(() => {
+    const parts = ROOMS.map((r) => {
+      const n = activePresenceIn(presence, r.id, now).length;
+      return n > 0 ? `${r.name} ${n}명` : null;
+    }).filter(Boolean);
+    return parts.length > 0 ? `지금 ${parts.join(" · ")} 이용 중` : "지금 동방을 쓰는 사람이 없어요";
+  }, [presence, now]);
+
   return (
     <>
     <PwaInstallGuideBanner />
     <div className="flex-1 overflow-y-auto px-5 py-6">
       <div className="mb-7">
         <p className="text-sm text-slate-500">반가워요</p>
-        <h2 className="text-2xl font-black text-slate-800 mt-0.5">{nickname}님 👋</h2>
+        <h2 className="text-2xl font-black text-slate-800 mt-0.5">{nameWithGrade(myProfile?.name, myProfile?.grade, nickname)}님 👋</h2>
         <p className="text-sm text-slate-500 mt-2">
           {isDormant ? "휴면 계정이에요. 예약은 관리자 문의 후 이용할 수 있어요." : "무엇을 하시겠어요?"}
         </p>
       </div>
 
       <div className="flex flex-col gap-3">
+        {/* 동방 입장하기 — 예약 없이 지금 바로 쓰면서 내가 있다고 알리는 버튼 */}
+        <button
+          onClick={() => {
+            if (isDormant) {
+              alert("휴면 계정은 동방 입장을 기록할 수 없어요. 관리자에게 문의해주세요.");
+              return;
+            }
+            setEntrySheet(true);
+          }}
+          className={`flex items-center gap-4 rounded-3xl p-5 text-left transition focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 ${
+            isDormant
+              ? "opacity-50 bg-white ring-1 ring-slate-200"
+              : myPresence
+              ? "bg-emerald-600 text-white shadow-lg shadow-emerald-200 active:scale-[0.99]"
+              : "bg-white ring-1 ring-slate-200 active:scale-[0.99]"
+          }`}
+        >
+          <div
+            className={`w-14 h-14 rounded-2xl flex items-center justify-center shrink-0 ${
+              myPresence && !isDormant ? "bg-white/15" : "bg-emerald-50"
+            }`}
+          >
+            <LogIn size={26} className={myPresence && !isDormant ? "text-white" : "text-emerald-600"} />
+          </div>
+          <div className="min-w-0">
+            <p className={`text-lg font-black ${myPresence && !isDormant ? "" : "text-slate-800"}`}>
+              {myPresence ? "동방 이용 중" : "동방 입장하기"}
+            </p>
+            <p className={`text-sm mt-0.5 ${myPresence && !isDormant ? "text-emerald-100" : "text-slate-500"}`}>
+              {myPresence
+                ? `${ROOMS.find((r) => r.id === myPresence.roomId)?.name} · ${hhmm(new Date(myPresence.endAt))}까지`
+                : occupancySummary}
+            </p>
+          </div>
+        </button>
+
         {/* 예약하기 (휴면이면 흐리게) */}
         <button
           onClick={onReserve}
@@ -2810,6 +3496,23 @@ function MenuScreen({ nickname, isAdmin, isDormant, onReserve, onCheck, onCalend
       </div>
     </div>
 
+    {entrySheet && (
+      <RoomEntrySheet
+        nickname={nickname}
+        presence={presence}
+        reservations={reservations}
+        closures={closures}
+        myPresence={myPresence}
+        now={now}
+        onEnter={onEnterRoom}
+        onLeave={async () => {
+          await onLeaveRoom();
+          setEntrySheet(false);
+        }}
+        onClose={() => setEntrySheet(false)}
+      />
+    )}
+
     <HelpChatWidget nickname={nickname} />
     </>
   );
@@ -2872,6 +3575,8 @@ function WeekDayPicker({ nickname, isAdmin, reservations, closures, bookingOpenC
           roomShort: room.short,
           start: slot.start,
           owner: res.owner,
+          ownerName: res.ownerName || "",
+          ownerGrade: res.ownerGrade || "",
           reason: res.reason || "etc",
           recurring: !!res.recurring,
           mine: res.owner === nickname,
@@ -3038,7 +3743,7 @@ function WeekDayPicker({ nickname, isAdmin, reservations, closures, bookingOpenC
                             <span className={`w-1.5 h-1.5 rounded-full ${rs.dot}`} aria-hidden="true" />
                             <span className="font-black opacity-70">{r.roomShort}</span>
                             {r.start}시
-                            <span className="opacity-80">· {shortenId(r.owner)}{r.recurring ? "(정기)" : ""}</span>
+                            <span className="opacity-80">· {r.ownerName ? nameWithGrade(r.ownerName, r.ownerGrade) : shortenId(r.owner)}{r.recurring ? "(정기)" : ""}</span>
                           </span>
                         );
                       })}
@@ -3080,10 +3785,12 @@ function WeekDayPicker({ nickname, isAdmin, reservations, closures, bookingOpenC
 // ============================================================
 // 캘린더 보기: 행사·시험·예약을 월간 캘린더에 표시
 // ============================================================
+// 색은 예약 사유 색(파랑·주황·보라·회색)과 겹치지 않게 고른다.
+// 알림 탭에서는 예약(사유 색)과 행사·시험이 같은 목록에 함께 나오기 때문.
 const EVENT_TYPES = {
-  event: { label: "행사", color: "bg-violet-500", text: "text-violet-700", bg: "bg-violet-50", ring: "ring-violet-200" },
-  exam:  { label: "시험", color: "bg-amber-500",  text: "text-amber-700",  bg: "bg-amber-50",  ring: "ring-amber-200" },
-  reservation: { label: "예약", color: "bg-emerald-500", text: "text-emerald-700", bg: "bg-emerald-50", ring: "ring-emerald-200" },
+  event: { label: "행사", color: "bg-emerald-500", text: "text-emerald-700", bg: "bg-emerald-50", ring: "ring-emerald-200" },
+  exam:  { label: "시험", color: "bg-cyan-600",    text: "text-cyan-700",    bg: "bg-cyan-50",    ring: "ring-cyan-200" },
+  reservation: { label: "예약", color: "bg-red-500", text: "text-red-700", bg: "bg-red-50", ring: "ring-red-200" },
 };
 
 function CalendarView({ nickname, reservations, calendarEvents, onSaveEvent, onDeleteEvent }) {
@@ -3129,6 +3836,8 @@ function CalendarView({ nickname, reservations, calendarEvents, onSaveEvent, onD
             type: "reservation",
             title: `${room?.name || roomId} ${slot?.label || slotId}`,
             owner: res.owner,
+            ownerName: res.ownerName || "",
+            ownerGrade: res.ownerGrade || "",
             mine: res.owner === nickname,
             source: "reservation",
           });
@@ -3305,7 +4014,7 @@ function CalendarView({ nickname, reservations, calendarEvents, onSaveEvent, onD
                       <p className="text-[11px] text-slate-500">
                         {t.label}
                         {ev.grade && ` · ${ev.grade}`}
-                        {isRes && ev.owner && ` · ${ev.owner}`}
+                        {isRes && (ev.ownerName || ev.owner) && ` · ${reservationOwnerLabel(ev)}`}
                       </p>
                     </div>
                     {editing && !isRes && (
@@ -3878,7 +4587,8 @@ function AdminStats({ reservations, users }) {
           if (slot) hourCounts[slot.start] = (hourCounts[slot.start] || 0) + 1;
           const weekday = new Date(`${dateKey}T00:00:00`).getDay();
           weekdayCounts[weekday]++;
-          const reasonId = res.reason || "etc";
+          // reasonOf가 옛 사유 id까지 정리해주므로 통계에서도 그대로 쓴다
+          const reasonId = reasonOf(res.reason).id;
           reasonCounts[reasonId] = (reasonCounts[reasonId] || 0) + 1;
           if (res.recurring) recurringCount++;
           const key = res.ownerUid || res.owner || "unknown";
@@ -4772,6 +5482,8 @@ function HomeShell({ nickname, onLogout }) {
   const [calendarEvents, setCalendarEvents] = useState({});
   // 휴관(임시 예약 차단) 목록 — 로그인한 사람이면 누구나 조회 가능(예약 화면에 이유 표시용)
   const [closures, setClosures] = useState({});
+  // 지금 동방에 있다고 알린 사람들 { roomId: { uid: {...} } }
+  const [presence, setPresence] = useState({});
   // 내가 관리자인지 여부
   const [isAdmin, setIsAdmin] = useState(false);
   // 내 프로필 (휴면 여부 등)
@@ -4820,6 +5532,25 @@ function HomeShell({ nickname, onLogout }) {
     const closuresRef = ref(db, "clubRoomScheduler/roomClosures");
     const unsub = onValue(closuresRef, (snap) => {
       setClosures(snap.val() || {});
+    });
+    return unsub;
+  }, []);
+
+  // 동방 입장 기록. 남의 기록은 지울 권한이 없으므로 화면에서 걸러 보여주고,
+  // 내 기록만 이용 시간이 지났으면 이 자리에서 정리한다.
+  useEffect(() => {
+    const presenceRef = ref(db, "clubRoomScheduler/roomPresence");
+    const unsub = onValue(presenceRef, (snap) => {
+      const val = snap.val() || {};
+      setPresence(val);
+      const uid = auth.currentUser?.uid;
+      if (!uid) return;
+      ROOMS.forEach((r) => {
+        const mine = val?.[r.id]?.[uid];
+        if (mine && (!mine.endAt || mine.endAt <= Date.now())) {
+          remove(ref(db, `clubRoomScheduler/roomPresence/${r.id}/${uid}`)).catch(() => {});
+        }
+      });
     });
     return unsub;
   }, []);
@@ -4932,6 +5663,9 @@ function HomeShell({ nickname, onLogout }) {
         return {
           owner: nickname,
           ownerUid: uid,
+          // 다른 회원 화면에서 "이름 (학년)"으로 보여주기 위한 비정규화 저장
+          // (일반 회원은 남의 프로필을 읽을 수 없어서 예약에 함께 담아둠)
+          ...(myProfile?.name ? { ownerName: myProfile.name, ownerGrade: myProfile.grade || "" } : {}),
           avatar: "🧑‍💻",
           reason: reason || "etc",
           createdAt: Date.now(),
@@ -4948,7 +5682,7 @@ function HomeShell({ nickname, onLogout }) {
       }
       return result;
     },
-    [nickname, isDormant]
+    [nickname, isDormant, myProfile]
   );
 
   const cancel = useCallback(async (roomId, dateKey, slotId) => {
@@ -4956,6 +5690,51 @@ function HomeShell({ nickname, onLogout }) {
     if (!uid) return;
     const slotRef = ref(db, `clubRoomScheduler/reservations/${roomId}/${dateKey}/${slotId}`);
     await remove(slotRef);
+  }, []);
+
+  // 동방 입장 기록 남기기 — 한 사람은 한 방에만 있을 수 있으므로 다른 방 기록은 지운다
+  const enterRoom = useCallback(
+    async (roomId, end) => {
+      const uid = auth.currentUser?.uid;
+      if (!uid) return;
+      if (isDormant) {
+        alert("휴면 계정은 동방 입장을 기록할 수 없어요.");
+        return;
+      }
+      try {
+        await set(ref(db, `clubRoomScheduler/roomPresence/${roomId}/${uid}`), {
+          owner: nickname,
+          name: myProfile?.name || "",
+          grade: myProfile?.grade || "",
+          startAt: Date.now(),
+          endAt: end.getTime(),
+        });
+        for (const r of ROOMS) {
+          if (r.id !== roomId) await remove(ref(db, `clubRoomScheduler/roomPresence/${r.id}/${uid}`));
+        }
+      } catch {
+        alert("입장 기록을 저장하지 못했어요. 잠시 뒤 다시 시도해주세요.");
+      }
+    },
+    [nickname, myProfile, isDormant]
+  );
+
+  // 퇴실 — 모든 방에서 내 기록을 지운다
+  const leaveRoom = useCallback(async () => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    for (const r of ROOMS) {
+      await remove(ref(db, `clubRoomScheduler/roomPresence/${r.id}/${uid}`));
+    }
+  }, []);
+
+  // 예약을 옮기지 않고 사유만 바꿀 때 (내 예약 수정 시트에서 사용)
+  const updateReservationReason = useCallback(async (roomId, dateKey, slotId, reason) => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    await update(ref(db, `clubRoomScheduler/reservations/${roomId}/${dateKey}/${slotId}`), {
+      reason: reason || "etc",
+    });
   }, []);
 
   // 정기예약 전체(같은 seriesId) 취소 — 관리자 전용
@@ -5246,7 +6025,7 @@ function HomeShell({ nickname, onLogout }) {
   }[nav];
 
   return (
-    <div className="flex flex-col h-full bg-slate-50">
+    <div className="flex flex-col h-full" style={{ background: APP_BG }}>
       {/* 헤더 */}
       <header className="shrink-0 px-4 pb-3 bg-white border-b border-slate-100" style={{ paddingTop: "max(1.25rem, env(safe-area-inset-top))" }}>
         <div className="flex items-center gap-2">
@@ -5264,22 +6043,29 @@ function HomeShell({ nickname, onLogout }) {
             </div>
           )}
           <h1 className="text-lg font-black text-slate-800 flex-1">
-            {HEADER.title || "동아리방 예약"}
+            {HEADER.title || APP_NAME}
           </h1>
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 bg-slate-100 px-2.5 py-1.5 rounded-xl">
             <span className="text-sm">🧑‍💻</span>
-            {nickname}
+            {nameWithGrade(myProfile?.name, myProfile?.grade, nickname)}
           </div>
         </div>
       </header>
 
-      {/* 본문 */}
-      <main className="flex-1 relative overflow-hidden">
+      {/* 본문 — 각 화면이 flex-1/shrink-0으로 높이를 나눠 갖고 자기 안에서 스크롤하므로
+          여기가 반드시 세로 flex 컨테이너여야 한다 (아니면 화면이 잘려 나감) */}
+      <main className="flex-1 relative overflow-hidden flex flex-col">
         {nav === "home" && (
           <MenuScreen
             nickname={nickname}
+            myProfile={myProfile}
             isAdmin={isAdmin}
             isDormant={isDormant}
+            presence={presence}
+            reservations={reservations}
+            closures={closures}
+            onEnterRoom={enterRoom}
+            onLeaveRoom={leaveRoom}
             onReserve={() => {
               if (isDormant) {
                 alert("휴면 계정은 예약할 수 없어요. 관리자에게 문의해 휴면을 해제해주세요.");
@@ -5323,7 +6109,15 @@ function HomeShell({ nickname, onLogout }) {
           />
         )}
         {nav === "mine" && (
-          <MyReservationsTab nickname={nickname} reservations={reservations} onCancel={cancel} onCancelSeries={cancelSeries} />
+          <MyReservationsTab
+            nickname={nickname}
+            reservations={reservations}
+            closures={closures}
+            onReserve={reserve}
+            onCancel={cancel}
+            onCancelSeries={cancelSeries}
+            onUpdateReason={updateReservationReason}
+          />
         )}
         {nav === "calendar" && (
           <CalendarView
@@ -5428,12 +6222,17 @@ export default function App() {
     setScreen("login");
   };
 
+  // 데스크톱에서 목업 카드 주변까지 같은 바탕색. 카드는 그림자로 구분된다
   return (
-    <div className="w-full min-h-[100dvh] sm:min-h-screen flex items-center justify-center bg-indigo-950 sm:py-6">
+    <div
+      className="w-full min-h-[100dvh] sm:min-h-screen flex items-center justify-center sm:py-6"
+      style={{ background: APP_BG }}
+    >
       <style>{`@keyframes slideUp { from { transform: translateY(100%); } to { transform: translateY(0); } }`}</style>
       {/* 모바일: 화면 전체를 꽉 채움 / 데스크톱(sm 이상): 휴대폰 목업처럼 카드로 표시 */}
       <div
-        className="relative bg-slate-50 overflow-hidden w-full h-[100dvh] rounded-none shadow-none sm:w-full sm:max-w-[430px] sm:h-[820px] sm:rounded-[28px] sm:shadow-2xl"
+        className="relative overflow-hidden w-full h-[100dvh] rounded-none shadow-none sm:w-full sm:max-w-[430px] sm:h-[820px] sm:rounded-[28px] sm:shadow-2xl"
+        style={{ background: APP_BG }}
       >
         {screen === "splash" && <SplashScreen onNext={() => setScreen("login")} />}
         {screen === "login" && (
